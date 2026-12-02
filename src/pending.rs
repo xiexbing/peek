@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use crate::tree::{NodeId, Rid, Token, Tree, ROOT};
 
 mod clpm;
+mod radix_cursor;
 
 pub struct PendingTree {
     tree: Tree,
@@ -405,6 +406,11 @@ impl PyPendingTree {
             out.push((id, node.parent, node.edge.clone(), terminators, node.pending_count));
         }
         out
+    }
+
+    /// Compute exact main-cache hits against an SGLang RadixCache root.
+    fn compute_main_hits_cursor(&self, cache_root: Bound<'_, PyAny>) -> PyResult<HashMap<Rid, usize>> {
+        self.inner.compute_main_hits_cursor(cache_root)
     }
 
     /// Compute main-cache match length for every pending rid in a single
