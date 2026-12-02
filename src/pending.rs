@@ -25,6 +25,8 @@ use std::collections::HashMap;
 
 use crate::tree::{NodeId, Rid, Token, Tree, ROOT};
 
+mod clpm;
+
 pub struct PendingTree {
     tree: Tree,
     /// rid -> token path. Kept so remove(rid) doesn't need tokens from the caller.
@@ -280,6 +282,22 @@ impl PyPendingTree {
             out.insert(rid, self.inner.tree.cluster_info(rid, tokens));
         }
         out
+    }
+
+    /// Order prepared cLPM requests and return the updated fairness-lane share.
+    #[pyo3(signature = (rows, a_share, group_major, previous_b_share, slo_budget_s))]
+    fn clpm_order(
+        &self,
+        rows: Vec<clpm::InputRow>,
+        a_share: f64,
+        group_major: bool,
+        previous_b_share: Option<f64>,
+        slo_budget_s: f64,
+    ) -> PyResult<(Vec<usize>, Option<f64>)> {
+        if !a_share.is_finite() || previous_b_share.is_some_and(|share| !share.is_finite()) {
+            return Err(PyValueError::new_err("non-finite cLPM lane share"));
+        }
+        Ok(self.inner.clpm_order(rows, a_share, group_major, previous_b_share, slo_budget_s))
     }
 
     /// LPM schedule order for the given waiting requests, using this pending
