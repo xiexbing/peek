@@ -172,6 +172,15 @@ PEEK_ONLINE_CLPM_DYNAMIC_LANE=1
 PEEK_ONLINE_EVICTION_MODE=cluster
 ```
 
+### Native in SGLang: `--schedule-policy peek-lpm`
+
+[sgl-project/sglang#54988](https://github.com/sgl-project/sglang/pull/54988) adds PEEK's pending
+tree to SGLang itself, with no patching: `--schedule-policy peek-lpm` gives lpm's exact order from
+one walk of a radix tree of the waiting queue against a mirror of the KV cache (§3.1, Algorithm 1),
+with no 128-request cutoff. Its native core is [`peek-kv`](https://pypi.org/project/peek-kv/)
+(`pip install peek-kv`), built from this repo's crate (`packaging/peek-kv`). Benchmarks and
+results: [`benchmarks/sglang_pr`](benchmarks/sglang_pr).
+
 ## Offline mode -- batched / scheduler-side
 
 `peek.offline` patches the engine's source files directly (under

@@ -30,6 +30,7 @@ crate-type = ["cdylib", "rlib"]
 # also apply it to `cargo test`, whose test binary must link libpython -- with
 # the feature on, pyo3 omits those symbols and the test target fails to link.
 pyo3 = { version = "0.22", features = ["abi3-py39"] }
+peek-radix = { path = "peek-radix" }
 rustc-hash = "2"
 
 [profile.release]
