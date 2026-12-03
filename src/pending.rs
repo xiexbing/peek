@@ -18,7 +18,11 @@
 
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList};
+use pyo3::types::{PyAny, PyBytes, PyList};
+use pyo3::exceptions::PyRuntimeError;
+
+use crate::clpm::{clpm_order, ClpmOut, ClpmParams};
+use crate::mirror::{tokens_from_i64_bytes, PyCacheMirror};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -29,6 +33,9 @@ pub struct PendingTree {
     tree: Tree,
     /// rid -> token path. Kept so remove(rid) doesn't need tokens from the caller.
     pub(crate) paths: FxHashMap<Rid, Vec<Token>>,
+    /// Bumped on every successful insert/remove. Cursors from `demand_step`
+    /// (raw node ids) are only valid for the version they were made under.
+    pub(crate) version: u64,
 }
 
 impl Default for PendingTree {
@@ -38,10 +45,53 @@ impl Default for PendingTree {
 }
 
 impl PendingTree {
+    /// Σ over ancestor chain of (pending_count x edge_length), per rid.
+    pub(crate) fn req_scores_map(&self) -> FxHashMap<Rid, i64> {
+        let mut result: FxHashMap<Rid, i64> = FxHashMap::default();
+        result.reserve(self.paths.len());
+        let mut stack: Vec<(NodeId, i64)> = vec![(ROOT, 0)];
+        while let Some((node_id, score_here)) = stack.pop() {
+            let node = self.tree.node(node_id);
+            for &rid in &node.terminators {
+                result.insert(rid, score_here);
+            }
+            for &child_id in node.children.values() {
+                let child = self.tree.node(child_id);
+                let contribution = (child.pending_count as i64) * (child.edge.len() as i64);
+                stack.push((child_id, score_here + contribution));
+            }
+        }
+        result
+    }
+
+    /// Deepest `pending_count >= 2` non-root ancestor per rid (None = singleton).
+    pub(crate) fn cluster_info_map(&self) -> FxHashMap<Rid, Option<(NodeId, usize, u32)>> {
+        let mut out: FxHashMap<Rid, Option<(NodeId, usize, u32)>> = FxHashMap::default();
+        out.reserve(self.paths.len());
+        let mut stack: Vec<(NodeId, usize, Option<(NodeId, usize, u32)>)> = vec![(ROOT, 0, None)];
+        while let Some((node_id, depth, inherited)) = stack.pop() {
+            let node = self.tree.node(node_id);
+            let cluster = if node_id != ROOT && node.pending_count >= 2 {
+                Some((node_id, depth, node.pending_count))
+            } else {
+                inherited
+            };
+            for &rid in &node.terminators {
+                out.insert(rid, cluster);
+            }
+            for &child_id in node.children.values() {
+                let child_depth = depth + self.tree.node(child_id).edge.len();
+                stack.push((child_id, child_depth, cluster));
+            }
+        }
+        out
+    }
+
     pub fn new() -> Self {
         Self {
             tree: Tree::new(),
             paths: FxHashMap::default(),
+            version: 0,
         }
     }
 
@@ -61,6 +111,7 @@ impl PendingTree {
         }
         self.tree.insert(rid, &tokens);
         self.paths.insert(rid, tokens);
+        self.version += 1;
         true
     }
 
@@ -70,6 +121,7 @@ impl PendingTree {
             return false;
         };
         let ok = self.tree.remove(rid, &tokens);
+        self.version += 1;
         debug_assert!(ok, "path/tree inconsistency for rid={}", rid);
         ok
     }
@@ -129,6 +181,104 @@ impl PyPendingTree {
         Ok(())
     }
 
+    /// `insert` for sglang 0.5.23 token buffers: `origin` / `output` are
+    /// `array('q').tobytes()` (int64 native-endian). One memcpy on the Python
+    /// side instead of building a 4k-element list. ValueError on duplicate rid
+    /// or undecodable bytes.
+    fn insert_i64_bytes(
+        &mut self,
+        rid: u64,
+        origin: &Bound<'_, PyBytes>,
+        output: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
+        let (a, b) = (origin.as_bytes(), output.as_bytes());
+        let mut buf = Vec::with_capacity(a.len() + b.len());
+        buf.extend_from_slice(a);
+        buf.extend_from_slice(b);
+        let Some(tokens) = tokens_from_i64_bytes(&buf) else {
+            return Err(PyValueError::new_err("token bytes not decodable as int64 < 2^32"));
+        };
+        if !self.inner.insert(rid, tokens) {
+            return Err(PyValueError::new_err(format!("rid {} already present", rid)));
+        }
+        Ok(())
+    }
+
+    /// Native dual-walk against a `CacheMirror`: same result as
+    /// `compute_main_hits_stepwise(stepwise_matcher(root), ..., 1)` over the
+    /// sglang tree the mirror tracks, with no Python in the loop.
+    /// Raises RuntimeError if the mirror is broken (caller falls back).
+    fn compute_main_hits_mirror(&self, mirror: PyRef<'_, PyCacheMirror>) -> PyResult<HashMap<u64, usize>> {
+        let m = &mirror.inner;
+        if let Some(why) = &m.broken {
+            return Err(PyRuntimeError::new_err(format!("cache mirror broken: {why}")));
+        }
+        let mut result: HashMap<u64, usize> = HashMap::with_capacity(self.inner.paths.len());
+        let mut scratch: Vec<NodeId> = Vec::new();
+        // (pending node, hit at node, mirror cursor node, cursor offset)
+        let mut stack: Vec<(NodeId, usize, u32, usize)> = vec![(ROOT, 0, m.root(), 0)];
+        let tree = &self.inner.tree;
+        while let Some((pn, hit, mn, off)) = stack.pop() {
+            for &rid in &tree.node(pn).terminators {
+                result.insert(rid, hit);
+            }
+            for &child in tree.node(pn).children.values() {
+                let edge = &tree.node(child).edge;
+                let (matched, nmn, noff) = m.step(mn, off, edge);
+                if matched >= edge.len() {
+                    stack.push((child, hit + edge.len(), nmn, noff));
+                } else {
+                    self.inner.assign_subtree_main_hit(child, hit + matched, &mut result, &mut scratch);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Native Cluster-LPM order (see clpm.rs). Per queue position i:
+    /// `rids[i]`, `main_hits[i]`, `tok_lens[i]` (= len(origin)+len(output)),
+    /// `arrival[i]` (NaN = absent). Returns None when a request's tokens no
+    /// longer match the pending tree (caller uses the Python reference), else
+    /// (order, deprio_indices, dyn) with dyn = (n_single, singles_no_arrival,
+    /// singleton_frac, age_pressure, raw_b, smoothed_b) or None.
+    #[pyo3(signature = (rids, main_hits, tok_lens, arrival, has_arrival, now,
+        check_threshold, deprioritize_threshold, age_alpha, big_lane_share,
+        group_major, dynamic_lane, slo_budget_s, prev_b))]
+    #[allow(clippy::too_many_arguments)]
+    fn clpm_order(
+        &self,
+        rids: Vec<u64>,
+        main_hits: Vec<i64>,
+        tok_lens: Vec<usize>,
+        arrival: Vec<f64>,
+        has_arrival: bool,
+        now: f64,
+        check_threshold: i64,
+        deprioritize_threshold: i64,
+        age_alpha: f64,
+        big_lane_share: f64,
+        group_major: bool,
+        dynamic_lane: bool,
+        slo_budget_s: f64,
+        prev_b: f64,
+    ) -> PyResult<Option<(Vec<usize>, Vec<usize>, Option<(u32, u32, f64, f64, f64, f64)>)>> {
+        let n = rids.len();
+        if main_hits.len() != n || tok_lens.len() != n || arrival.len() != n {
+            return Err(PyValueError::new_err("clpm_order: per-request inputs differ in length"));
+        }
+        let params = ClpmParams {
+            check_threshold, deprioritize_threshold, has_arrival, now, age_alpha,
+            big_lane_share, group_major, dynamic_lane, slo_budget_s, prev_b,
+        };
+        Ok(match clpm_order(&self.inner, &rids, &main_hits, &tok_lens, &arrival, &params) {
+            ClpmOut::StaleTokens => None,
+            ClpmOut::Done(order, deprio, d) => Some((order, deprio, d.map(|d| (
+                d.n_single, d.singles_no_arrival, d.singleton_frac, d.age_pressure,
+                d.raw_b, d.smoothed_b,
+            )))),
+        })
+    }
+
     /// Remove a pending request by rid. Raises KeyError if not present.
     fn remove(&mut self, rid: u64) -> PyResult<()> {
         if !self.inner.remove(rid) {
@@ -140,6 +290,70 @@ impl PyPendingTree {
     /// Same as `remove` but returns False instead of raising if rid is absent.
     fn discard(&mut self, rid: u64) -> bool {
         self.inner.remove(rid)
+    }
+
+    /// Bulk remove. Returns the number of rids that were present and removed.
+    /// Unlike `remove`, missing rids are silently skipped -- matches `discard`
+    /// semantics for batch convenience.
+    fn remove_many(&mut self, rids: Vec<u64>) -> usize {
+        let mut n = 0;
+        for rid in rids {
+            if self.inner.remove(rid) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// LPM schedule order for the given waiting requests, using this pending
+    /// tree for the in-batch pioneer/sibling dedup -- replacing stock LPM's
+    /// per-call auxiliary radix tree. `reqs` is `(rid, main_hit)` in arrival
+    /// order; returns the admission order as indices into `reqs`.
+    ///
+    /// Order: descending `main_hit` (cache-warm first). A cold request
+    /// (`main_hit <= check_threshold`) that shares at least
+    /// `deprioritize_threshold` prefix tokens with an earlier-arriving cold
+    /// request is deprioritized to the tail -- the first request claiming a
+    /// given prefix is the pioneer, the rest are siblings. Ties keep arrival
+    /// order. All lookups + dedup + stable sort run in Rust (no per-request
+    /// Python<->Rust crossings).
+    ///
+    /// The claim key is the position of the request's first
+    /// `deprioritize_threshold` tokens, which is what "shares >= threshold
+    /// tokens" actually means. Keying on `cluster_info`'s cluster node instead
+    /// would be wrong: that returns the *deepest* ancestor with
+    /// `pending_count >= 2`, so nested clusters get distinct ids and a request
+    /// sharing the shallower prefix would never see it as claimed. Requests
+    /// shorter than the threshold can't share that many tokens with anyone, so
+    /// they neither claim nor get deprioritized.
+    #[pyo3(signature = (reqs, check_threshold = 32, deprioritize_threshold = 32))]
+    fn lpm_order(
+        &self,
+        reqs: Vec<(u64, i64)>,
+        check_threshold: i64,
+        deprioritize_threshold: usize,
+    ) -> Vec<usize> {
+        let mut keys: Vec<(i64, bool)> = Vec::with_capacity(reqs.len());
+        let mut seen_prefixes: FxHashSet<(NodeId, usize)> = FxHashSet::default();
+        for &(rid, main_hit) in &reqs {
+            let mut is_deprioritized = false;
+            if main_hit <= check_threshold && deprioritize_threshold > 0 {
+                if let Some(tokens) = self.inner.paths.get(&rid) {
+                    if tokens.len() >= deprioritize_threshold {
+                        let claim = self
+                            .inner
+                            .tree
+                            .prefix_position(&tokens[..deprioritize_threshold]);
+                        // Prefix already claimed by an earlier (pioneer) request?
+                        if !seen_prefixes.insert(claim) {
+                            is_deprioritized = true;
+                        }
+                    }
+                }
+            }
+            keys.push((main_hit, is_deprioritized));
+        }
+        lpm_sort_order(keys)
     }
 
     /// Bulk insert. Equivalent to calling `insert` once per `(rid, tokens)`
@@ -176,19 +390,6 @@ impl PyPendingTree {
             debug_assert!(ok);
         }
         Ok(())
-    }
-
-    /// Bulk remove. Returns the number of rids that were present and removed.
-    /// Unlike `remove`, missing rids are silently skipped -- matches `discard`
-    /// semantics for batch convenience.
-    fn remove_many(&mut self, rids: Vec<u64>) -> usize {
-        let mut n = 0;
-        for rid in rids {
-            if self.inner.remove(rid) {
-                n += 1;
-            }
-        }
-        n
     }
 
     fn __contains__(&self, rid: u64) -> bool {
@@ -243,23 +444,7 @@ impl PyPendingTree {
     /// heavily-shared subtree yields high score; a lone singleton yields
     /// near zero. Single O(tree_size) DFS, O(1) per terminator annotation.
     fn compute_req_scores(&self) -> HashMap<u64, i64> {
-        let mut result: HashMap<u64, i64> =
-            HashMap::with_capacity(self.inner.paths.len());
-        let mut stack: Vec<(NodeId, i64)> = Vec::new();
-        stack.push((ROOT, 0));
-        while let Some((node_id, score_here)) = stack.pop() {
-            let node = self.inner.tree.node(node_id);
-            for &rid in &node.terminators {
-                result.insert(rid, score_here);
-            }
-            for &child_id in node.children.values() {
-                let child = self.inner.tree.node(child_id);
-                let contribution =
-                    (child.pending_count as i64) * (child.edge.len() as i64);
-                stack.push((child_id, score_here + contribution));
-            }
-        }
-        result
+        self.inner.req_scores_map().into_iter().collect()
     }
 
     /// Cluster info for `rid`: `(cluster_node_id, cluster_depth, cluster_size)`.
@@ -273,64 +458,12 @@ impl PyPendingTree {
     /// Bulk cluster info for every pending rid. Returns a dict keyed by rid
     /// whose value is either `(cluster_node_id, cluster_depth, cluster_size)`
     /// or `None` for singletons. Collapses N Python↔Rust crossings into one.
+    ///
+    /// Single O(tree_size) DFS that carries the deepest `pending_count >= 2`
+    /// node seen so far (root excluded), instead of re-descending every rid's
+    /// path from the root (O(N x D)). Same result as per-rid `cluster_info`.
     fn all_cluster_info(&self) -> HashMap<u64, Option<(u32, usize, u32)>> {
-        let mut out: HashMap<u64, Option<(u32, usize, u32)>> =
-            HashMap::with_capacity(self.inner.paths.len());
-        for (&rid, tokens) in &self.inner.paths {
-            out.insert(rid, self.inner.tree.cluster_info(rid, tokens));
-        }
-        out
-    }
-
-    /// LPM schedule order for the given waiting requests, using this pending
-    /// tree for the in-batch pioneer/sibling dedup -- replacing stock LPM's
-    /// per-call auxiliary radix tree. `reqs` is `(rid, main_hit)` in arrival
-    /// order; returns the admission order as indices into `reqs`.
-    ///
-    /// Order: descending `main_hit` (cache-warm first). A cold request
-    /// (`main_hit <= check_threshold`) that shares at least
-    /// `deprioritize_threshold` prefix tokens with an earlier-arriving cold
-    /// request is deprioritized to the tail -- the first request claiming a
-    /// given prefix is the pioneer, the rest are siblings. Ties keep arrival
-    /// order. All lookups + dedup + stable sort run in Rust (no per-request
-    /// Python<->Rust crossings).
-    ///
-    /// The claim key is the position of the request's first
-    /// `deprioritize_threshold` tokens, which is what "shares >= threshold
-    /// tokens" actually means. Keying on `cluster_info`'s cluster node instead
-    /// would be wrong: that returns the *deepest* ancestor with
-    /// `pending_count >= 2`, so nested clusters get distinct ids and a request
-    /// sharing the shallower prefix would never see it as claimed. Requests
-    /// shorter than the threshold can't share that many tokens with anyone, so
-    /// they neither claim nor get deprioritized.
-    #[pyo3(signature = (reqs, check_threshold = 32, deprioritize_threshold = 32))]
-    fn lpm_order(
-        &self,
-        reqs: Vec<(u64, i64)>,
-        check_threshold: i64,
-        deprioritize_threshold: usize,
-    ) -> Vec<usize> {
-        let mut keys: Vec<(i64, bool)> = Vec::with_capacity(reqs.len());
-        let mut seen_prefixes: FxHashSet<(NodeId, usize)> = FxHashSet::default();
-        for &(rid, main_hit) in &reqs {
-            let mut is_deprioritized = false;
-            if main_hit <= check_threshold && deprioritize_threshold > 0 {
-                if let Some(tokens) = self.inner.paths.get(&rid) {
-                    if tokens.len() >= deprioritize_threshold {
-                        let claim = self
-                            .inner
-                            .tree
-                            .prefix_position(&tokens[..deprioritize_threshold]);
-                        // Prefix already claimed by an earlier (pioneer) request?
-                        if !seen_prefixes.insert(claim) {
-                            is_deprioritized = true;
-                        }
-                    }
-                }
-            }
-            keys.push((main_hit, is_deprioritized));
-        }
-        lpm_sort_order(keys)
+        self.inner.cluster_info_map().into_iter().collect()
     }
 
     /// Return the token sequence currently stored for `rid`, or None if absent.
@@ -345,6 +478,28 @@ impl PyPendingTree {
     /// safe to evict; higher means more harmful.
     fn pending_demand(&self, path: Vec<u32>) -> u32 {
         self.inner.tree.pending_demand(&path)
+    }
+
+    /// `pending_demand(path[:b])` for each ascending `b` in `boundaries`, in
+    /// one walk. Used by eviction scoring to get the demand at every ancestor
+    /// level of a cache leaf without re-walking from the root per level.
+    fn demand_at_prefixes(&self, path: Vec<u32>, boundaries: Vec<usize>) -> Vec<u32> {
+        self.inner.tree.demand_at_prefixes(&path, &boundaries)
+    }
+
+    /// Mutation counter; changes whenever the tree may have been restructured.
+    fn version(&self) -> u64 {
+        self.inner.version
+    }
+
+    /// Resumable `pending_demand`: continue a walk from cursor `(node, off)`
+    /// over `seg` and return `(node', off', demand)` where demand is
+    /// `pending_demand(path_so_far + seg)`. Start at `(0, 0)` (root). A dead
+    /// cursor (`node == u32::MAX`) stays dead with demand 0. Cursors are only
+    /// valid while `version()` is unchanged.
+    fn demand_step(&self, node: u32, off: u32, seg: Vec<u32>) -> (u32, u32, u32) {
+        let (n, o, d) = self.inner.tree.demand_step(node, off as usize, &seg);
+        (n, o as u32, d)
     }
 
     /// Number of pending rids whose tokens END EXACTLY at `path`.
@@ -398,11 +553,6 @@ impl PyPendingTree {
     /// `cache_match_fn(tokens: list[int]) -> int` must return the length of
     /// the longest prefix of `tokens` present in the external cache.
     ///
-    /// `cache_match_fn` MUST NOT call back into this `PendingTree`. The whole
-    /// traversal runs under one `&self` borrow, so any mutating method invoked
-    /// from the callback raises `RuntimeError: Already borrowed` mid-walk.
-    /// Read-only methods are safe.
-    ///
     /// `min_pending_count` (default 1) controls whether to descend into
     /// subtrees of low-sharing reqs. Set to 2 to skip singleton subtrees --
     /// where a req's tail diverges from all other pending reqs -- on the
@@ -435,7 +585,44 @@ impl PyPendingTree {
         )?;
         Ok(result)
     }
+
+    /// Same result as `compute_main_hits`, but the cache is co-descended
+    /// instead of re-walked from its root for every edge.
+    ///
+    /// `step_fn(cursor, edge_tokens) -> (matched, next_cursor)` continues the
+    /// cache match from `cursor` over ONE edge's tokens and returns how many
+    /// of them matched plus the cursor after them (only used when the whole
+    /// edge matched). `root_cursor` is the cursor at the cache root. Because a
+    /// child is only descended when its parent's full path matched, the hit
+    /// for every rid is identical to `compute_main_hits` with a full-path
+    /// matcher -- but each shared prefix is compared once, and only the edge
+    /// (not the whole path) crosses into Python.
+    #[pyo3(signature = (step_fn, root_cursor, min_pending_count = 1))]
+    fn compute_main_hits_stepwise(
+        &self,
+        py: Python<'_>,
+        step_fn: Bound<'_, PyAny>,
+        root_cursor: PyObject,
+        min_pending_count: u32,
+    ) -> PyResult<HashMap<u64, usize>> {
+        let mut result: HashMap<u64, usize> =
+            HashMap::with_capacity(self.inner.paths.len());
+        let mut stack: Vec<NodeId> = Vec::new();
+        self.inner.dualwalk_step(
+            ROOT,
+            0,
+            false,
+            root_cursor,
+            &mut result,
+            &mut stack,
+            py,
+            &step_fn,
+            min_pending_count,
+        )?;
+        Ok(result)
+    }
 }
+
 
 /// LPM-faithful stable sort of waiting-queue positions.
 ///
@@ -530,6 +717,62 @@ impl PendingTree {
                 self.assign_subtree_main_hit(child_id, match_len, result, scratch);
             }
             path.truncate(path.len() - edge_len);
+        }
+        Ok(())
+    }
+
+    /// Cursor-passing variant of `dualwalk` (see `compute_main_hits_stepwise`).
+    /// Skip/descend logic is identical; only the cache query differs.
+    fn dualwalk_step(
+        &self,
+        node_id: NodeId,
+        main_hit_at_node: usize,
+        established: bool,
+        cursor: PyObject,
+        result: &mut HashMap<Rid, usize>,
+        scratch: &mut Vec<NodeId>,
+        py: Python<'_>,
+        step_fn: &Bound<'_, PyAny>,
+        min_pending_count: u32,
+    ) -> PyResult<()> {
+        for &rid in &self.tree.node(node_id).terminators {
+            result.insert(rid, main_hit_at_node);
+        }
+        let saved_stack_len = scratch.len();
+        scratch.extend(self.tree.node(node_id).children.values().copied());
+        while scratch.len() > saved_stack_len {
+            let child_id = scratch.pop().unwrap();
+            let child_pc = self.tree.node(child_id).pending_count;
+            if established && child_pc < min_pending_count {
+                self.assign_subtree_main_hit(child_id, main_hit_at_node, result, scratch);
+                continue;
+            }
+            let edge = &self.tree.node(child_id).edge;
+            let edge_len = edge.len();
+            let edge_arg = PyList::new_bound(py, edge.iter().copied());
+            let (matched, next_cursor): (usize, PyObject) = step_fn
+                .call1((cursor.clone_ref(py), edge_arg))?
+                .extract()?;
+            if matched >= edge_len {
+                self.dualwalk_step(
+                    child_id,
+                    main_hit_at_node + edge_len,
+                    true,
+                    next_cursor,
+                    result,
+                    scratch,
+                    py,
+                    step_fn,
+                    min_pending_count,
+                )?;
+            } else {
+                self.assign_subtree_main_hit(
+                    child_id,
+                    main_hit_at_node + matched,
+                    result,
+                    scratch,
+                );
+            }
         }
         Ok(())
     }

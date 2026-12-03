@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Install peek + sglang 0.5.9 (the canonical W-series engine for sglang).
+# Install peek + sglang 0.5.23 (CUDA 13; needs an NVIDIA driver >= ~580).
+# The paper's evaluation ran on sglang 0.5.9: check out tag v0.1.0-sglang0.5.9
+# for that setup (it also carries peek.offline's 0.5.9 source patches).
 # Idempotent: re-running is safe. Each step skips if already satisfied.
 #
 # Usage:
@@ -33,7 +35,12 @@
 #   SKIP_SGLANG=1      Don't install sglang (already installed)
 #   SKIP_BENCH=1       Don't install bench deps
 #   SKIP_LIBNUMA=1     Don't apt-install libnuma-dev (already present)
-#   SGLANG_VERSION     Override pinned sglang version (default 0.5.9)
+#   SGLANG_VERSION     Override pinned sglang version (default 0.5.23). peek's
+#                      online hook targets 0.5.23's scheduler/UnifiedRadixCache.
+#   SKIP_CUDA13=1      Don't install the env-local CUDA 13 toolkit wheels
+#   NVCC_VER           Pinned cu13 nvcc/nvvm/crt wheel version (default 13.4.92)
+#   LOCK_FILE          pip constraints for sglang's dependency set (default
+#                      scripts/requirements-sglang-0.5.23-cu13.lock; empty = none)
 #
 # Engine-coexistence note: sglang and vllm pin incompatible torch versions
 # and CANNOT share one Python env. Use install_peek_vllm.sh in a separate
@@ -49,7 +56,9 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SGLANG="${SKIP_SGLANG:-0}"
 SKIP_BENCH="${SKIP_BENCH:-0}"
 SKIP_LIBNUMA="${SKIP_LIBNUMA:-0}"
-SGLANG_VERSION="${SGLANG_VERSION:-0.5.9}"
+SGLANG_VERSION="${SGLANG_VERSION:-0.5.23}"
+NVCC_VER="${NVCC_VER:-13.4.92}"
+LOCK_FILE="${LOCK_FILE-$REPO_ROOT/scripts/requirements-sglang-0.5.23-cu13.lock}"
 
 echo "[peek+sglang] repo=$REPO_ROOT"
 echo "[peek+sglang] python=$($PY --version 2>&1)  ($(command -v "$PY"))"
@@ -131,7 +140,8 @@ echo "[peek+sglang] maturin: $("$PY" -m maturin --version 2>&1 || maturin --vers
 # ---------- 3. Build + install peek (Rust + Python wheel) ----------------
 SKIP_BUILD_AUTO=0
 if [[ "$SKIP_BUILD" != "1" && "${FORCE_BUILD:-0}" != "1" ]]; then
-  if "$PY" -c "import peek; from peek import PendingTree; PendingTree()" 2>/dev/null; then
+  # CacheMirror is the newest native class: an older build lacks it and must be rebuilt.
+  if "$PY" -c "from peek._core import CacheMirror, PendingTree; PendingTree()" 2>/dev/null; then
     echo "[peek+sglang] peek already built and importable; skipping maturin (FORCE_BUILD=1 to rebuild)"
     SKIP_BUILD_AUTO=1
   fi
@@ -148,17 +158,35 @@ else
   exit 1
 fi
 
-# ---------- 4. sglang engine ---------------------------------------------
+# ---------- 4. CUDA 13 toolkit (env-local) + sglang engine ----------------
+# sglang 0.5.23 ships torch 2.14 / CUDA 13 wheels and JIT-compiles kernels at
+# server start (tvm_ffi -> nvcc). Install the cu13 toolkit as wheels inside the
+# env so nvcc is 13.x regardless of the box's system CUDA; nvidia-cuda-cccl is
+# required (cuda_fp16.h pulls <nv/target> from the CCCL headers).
 if [[ "$SKIP_SGLANG" != "1" ]]; then
+  DRV_CUDA="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\.[0-9]*\).*/\1/p' | head -1)"
+  if [[ "${DRV_CUDA%%.*}" -lt 13 ]] 2>/dev/null; then
+    echo "[peek+sglang] ERROR: sglang $SGLANG_VERSION needs a CUDA 13 driver (>= ~580); this box reports CUDA ${DRV_CUDA:-unknown}." >&2
+    exit 1
+  fi
+  PIP=("$PY" -m pip install --quiet)
+  command -v uv >/dev/null 2>&1 && PIP=(uv pip install --python "$PY" --prerelease=allow)
+  CU13_DIR="$("$PY" -c 'import site; print(site.getsitepackages()[0])')/nvidia/cu13"
+  if [[ "${SKIP_CUDA13:-0}" != "1" ]]; then
+    echo "[peek+sglang] installing CUDA 13 toolkit wheels (nvcc $NVCC_VER)"
+    "${PIP[@]}" cuda-toolkit nvidia-cuda-runtime nvidia-cuda-nvrtc \
+      "nvidia-cuda-nvcc==$NVCC_VER" "nvidia-nvvm==$NVCC_VER" \
+      "nvidia-cuda-crt==$NVCC_VER" nvidia-cuda-cccl
+    # The wheels ship a runtime layout (lib/, versioned libcudart.so.13 only);
+    # sglang's JIT link step uses -L$CUDA_HOME/lib64 -lcudart.
+    ln -sfn lib "$CU13_DIR/lib64"
+    ln -sfn libcudart.so.13 "$CU13_DIR/lib/libcudart.so"
+  fi
   if ! "$PY" -c "import sglang" 2>/dev/null; then
     echo "[peek+sglang] installing sglang[all]==$SGLANG_VERSION (large download -- be patient)"
-    # uv is faster than pip for sglang's heavy dep tree; fall back to pip
-    # if uv isn't available.
-    if command -v uv >/dev/null 2>&1; then
-      uv pip install "sglang[all]==$SGLANG_VERSION"
-    else
-      "$PY" -m pip install --quiet "sglang[all]==$SGLANG_VERSION"
-    fi
+    CONSTRAINT=()
+    [[ -n "$LOCK_FILE" && -s "$LOCK_FILE" ]] && CONSTRAINT=(--constraint "$LOCK_FILE")
+    "${PIP[@]}" "${CONSTRAINT[@]}" "sglang[all]==$SGLANG_VERSION"
   fi
   echo "[peek+sglang] sglang: $("$PY" -c 'import sglang; print(sglang.__version__)')"
   if "$PY" -c "import peek.online.engines.sglang.patch_hook" 2>/dev/null; then
@@ -182,12 +210,21 @@ fi
 
 # ---------- 6. (optional) apply offline source-level patches -------------
 if [[ "${APPLY_OFFLINE_PATCHES:-0}" == "1" ]]; then
+  if [[ "$SGLANG_VERSION" != "0.5.9" ]]; then
+    echo "[peek+sglang] ERROR: peek.offline's source patches target sglang 0.5.9 only;" \
+         "use tag v0.1.0-sglang0.5.9 with SGLANG_VERSION=0.5.9." >&2
+    exit 1
+  fi
   echo "[peek+sglang] applying offline source-level patches to sglang"
   "$PY" -m peek.offline.install sglang
 fi
 
 echo
 echo "[peek+sglang] done."
+echo
+echo "[peek+sglang] In every shell that launches sglang, put the env-local CUDA 13 first:"
+echo "  CU13=\"\$(python -c 'import site; print(site.getsitepackages()[0])')/nvidia/cu13\""
+echo "  export CUDA_HOME=\"\$CU13\" PATH=\"\$CU13/bin:\$PATH\" LD_LIBRARY_PATH=\"\$CU13/lib:\${LD_LIBRARY_PATH:-}\""
 echo
 echo "[peek+sglang] To run with PEEK ONLINE (cluster-LPM scheduler + queue-aware eviction):"
 echo "  export PYTHONPATH=\"\$(pwd)/scripts/peek_sitecustomize:\${PYTHONPATH:-}\""
@@ -200,8 +237,11 @@ echo "  # peek_sitecustomize on PYTHONPATH is REQUIRED -- it imports peek's"
 echo "  # sglang patch_hook before sglang.launch_server runs. Without it, the"
 echo "  # PEEK_ONLINE_* flags install but produce no behavior change."
 echo
-echo "[peek+sglang] To run with PEEK OFFLINE (DFS reorder + queue-aware eviction):"
-echo "  APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_sglang.sh   # one-time"
+echo "  # peek pins sglang's Python radix-tree core (SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python):"
+echo "  # only that core exposes the eviction hook and the structure peek mirrors."
+echo
+echo "[peek+sglang] PEEK OFFLINE (DFS reorder + queue-aware eviction) needs sglang 0.5.9:"
+echo "  git checkout v0.1.0-sglang0.5.9 && SGLANG_VERSION=0.5.9 APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_sglang.sh"
 echo "  python -m sglang.launch_server \\"
 echo "    --model <hf-id> \\"
 echo "    --radix-eviction-policy queue-aware"

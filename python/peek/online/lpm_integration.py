@@ -79,11 +79,35 @@ from peek import PendingTree
 # Lane B share across scheduling ticks. Keyed by tree identity so multiple
 # tree instances don't cross-contaminate.
 _dyn_lane_state: Dict[int, float] = {}
+# Cumulative controller inputs/outputs for diagnosis (dumped in the profile).
+# singles_no_arrival counts singletons whose arrival time was not found, so
+# their wait could not feed age_pressure.
+_dyn_lane_stats: Dict[str, float] = {
+    "ticks": 0, "sum_singleton_frac": 0.0, "sum_age_pressure": 0.0,
+    "sum_raw_b": 0.0, "sum_smoothed_b": 0.0, "ticks_age_saturated": 0,
+    "singles": 0, "singles_no_arrival": 0,
+}
 
 
 class _ReqLike(Protocol):
     rid: str
     prefix_indices: object  # sglang-specific container; only length is read
+
+
+def _inbatch_prefix_key(r, k: int):
+    """First k tokens of origin_input_ids + output_ids as a tuple, or None if the
+    request is shorter than k. Slices instead of materialising the whole prompt:
+    sglang 0.5.23 stores token ids as array('q'), where list(prompt) costs
+    ~35-180 us per 4k-token request -- per cold request, per scheduling tick."""
+    oi = r.origin_input_ids
+    oo = r.output_ids or ()
+    n_oi = len(oi)
+    if n_oi + len(oo) < k:
+        return None
+    if n_oi >= k:
+        return tuple(oi[:k])
+    return tuple(oi) + tuple(oo[:k - n_oi])
+
 
 
 def compute_in_batch_deprioritize(
@@ -126,10 +150,9 @@ def compute_in_batch_deprioritize(
         main_hit = 0 if pi is None else len(pi)
         if main_hit > check_threshold:
             continue
-        tokens = list(r.origin_input_ids) + list(r.output_ids or [])
-        if len(tokens) < deprioritize_threshold:
+        prefix_key = _inbatch_prefix_key(r, deprioritize_threshold)
+        if prefix_key is None:
             continue
-        prefix_key = tuple(tokens[:deprioritize_threshold])
         if prefix_key in seen_prefixes:
             deprioritized.add(r.rid)
         else:
@@ -216,10 +239,9 @@ def peek_sort_inplace(
         main_hit = _mh(r)
         if main_hit > check_threshold:
             continue
-        tokens = list(r.origin_input_ids) + list(r.output_ids or [])
-        if len(tokens) < deprioritize_threshold:
+        prefix_key = _inbatch_prefix_key(r, deprioritize_threshold)
+        if prefix_key is None:
             continue
-        prefix_key = tuple(tokens[:deprioritize_threshold])
         if prefix_key in seen_prefixes:
             deprioritized.add(r.rid)
         else:
@@ -299,6 +321,7 @@ def peek_clpm_sort_inplace(
     group_major: bool = False,
     dynamic_lane: bool = False,
     slo_budget_s: float = 2.0,
+    now_s: Optional[float] = None,
 ) -> Set[str]:
     """Cluster-LPM with weighted 2-lane interleave (stride scheduler).
 
@@ -368,11 +391,10 @@ def peek_clpm_sort_inplace(
         if check_disabled:
             section_of[r.rid] = 1  # pioneer (no claim check)
             continue
-        tokens = list(r.origin_input_ids) + list(r.output_ids or [])
-        if len(tokens) < deprioritize_threshold:
+        prefix_key = _inbatch_prefix_key(r, deprioritize_threshold)
+        if prefix_key is None:
             section_of[r.rid] = 1  # pioneer (too short to be meaningfully deprioritized)
             continue
-        prefix_key = tuple(tokens[:deprioritize_threshold])
         if prefix_key in seen_prefixes:
             deprioritized.add(r.rid)
             section_of[r.rid] = 2  # sibling
@@ -384,7 +406,7 @@ def peek_clpm_sort_inplace(
     # Single `now` per tick; sampled unconditionally when arrival_ts is
     # present, since the dynamic-lane path also consumes it.
     need_now = bool(arrival_ts) and (age_alpha > 0 or dynamic_lane)
-    now = _time.time() if need_now else 0.0
+    now = (_time.time() if now_s is None else now_s) if need_now else 0.0
 
     n = len(waiting_queue)
 
@@ -410,12 +432,13 @@ def peek_clpm_sort_inplace(
             is_single = info_r is None or info_r[2] < 2
             if is_single:
                 n_single += 1
-                if arrival_ts:
-                    at = arrival_ts.get(r.rid)
-                    if at:
-                        age = now - at if now else 0.0
-                        if age > oldest_single_age:
-                            oldest_single_age = age
+                at = arrival_ts.get(r.rid) if arrival_ts else None
+                if not at:
+                    _dyn_lane_stats["singles_no_arrival"] += 1
+                else:
+                    age = now - at if now else 0.0
+                    if age > oldest_single_age:
+                        oldest_single_age = age
         singleton_frac = n_single / n
         age_pressure = (
             min(1.0, oldest_single_age / slo_budget_s)
@@ -427,6 +450,14 @@ def peek_clpm_sort_inplace(
         prev_b = _dyn_lane_state.get(key, 0.3)
         smoothed_b = 0.7 * prev_b + 0.3 * raw_b
         _dyn_lane_state[key] = smoothed_b
+        st = _dyn_lane_stats
+        st["ticks"] += 1
+        st["singles"] += n_single
+        st["sum_singleton_frac"] += singleton_frac
+        st["sum_age_pressure"] += age_pressure
+        st["sum_raw_b"] += raw_b
+        st["sum_smoothed_b"] += smoothed_b
+        st["ticks_age_saturated"] += age_pressure >= 1.0
         big_lane_share = 1.0 - smoothed_b
 
     # Pass 2: build per-req (lane_A_key, lane_B_key) pairs.
@@ -551,5 +582,86 @@ def peek_clpm_sort_inplace(
                 else:
                     b_vclock = float("inf")
 
+    waiting_queue[:] = [waiting_queue[i] for i in order]
+    return deprioritized
+
+
+_NAN = float("nan")
+_clpm_native_stats: Dict[str, int] = {"native": 0, "stale_fallback": 0}
+
+
+def peek_clpm_sort_native(
+    waiting_queue: List[_ReqLike],
+    rid_to_int: Dict[str, int],
+    tree: PendingTree,
+    *,
+    check_threshold: int = 32,
+    deprioritize_threshold: int = 32,
+    main_hits: Optional[Dict[int, int]] = None,
+    arrival_ts: Optional[Dict[str, float]] = None,
+    age_alpha: float = 0.0,
+    big_lane_share: float = 0.7,
+    group_major: bool = False,
+    dynamic_lane: bool = False,
+    slo_budget_s: float = 2.0,
+    now_s: Optional[float] = None,
+) -> Set[str]:
+    """`peek_clpm_sort_inplace` computed in Rust (`PendingTree.clpm_order`).
+
+    Identical order, deprioritized set, and dynamic-lane state/stats. The
+    in-batch prefix key is read from the pending tree's copy of each request's
+    tokens; if any request's current token length disagrees with that copy,
+    this cycle runs the Python reference instead.
+    """
+    import time as _time
+
+    if main_hits is None:  # native path needs dual-walk hits
+        return peek_clpm_sort_inplace(
+            waiting_queue, rid_to_int, tree, check_threshold=check_threshold,
+            deprioritize_threshold=deprioritize_threshold, main_hits=main_hits,
+            arrival_ts=arrival_ts, age_alpha=age_alpha, big_lane_share=big_lane_share,
+            group_major=group_major, dynamic_lane=dynamic_lane, slo_budget_s=slo_budget_s,
+            now_s=now_s)
+    rids = [rid_to_int[r.rid] for r in waiting_queue]
+    mh = [main_hits.get(i, 0) for i in rids]
+    tok_lens = [len(r.origin_input_ids) + len(r.output_ids or ()) for r in waiting_queue]
+    has_arr = bool(arrival_ts)
+    if has_arr:
+        g = arrival_ts.get
+        arrival = [g(r.rid, _NAN) for r in waiting_queue]
+    else:
+        arrival = [_NAN] * len(waiting_queue)
+    need_now = has_arr and (age_alpha > 0 or dynamic_lane)
+    now = (_time.time() if now_s is None else now_s) if need_now else 0.0
+    key = id(tree)
+    out = tree.clpm_order(
+        rids, mh, tok_lens, arrival, has_arr, now,
+        int(check_threshold), int(deprioritize_threshold), float(age_alpha),
+        float(big_lane_share), bool(group_major), bool(dynamic_lane),
+        float(slo_budget_s), _dyn_lane_state.get(key, 0.3),
+    )
+    if out is None:
+        _clpm_native_stats["stale_fallback"] += 1
+        return peek_clpm_sort_inplace(
+            waiting_queue, rid_to_int, tree, check_threshold=check_threshold,
+            deprioritize_threshold=deprioritize_threshold, main_hits=main_hits,
+            arrival_ts=arrival_ts, age_alpha=age_alpha, big_lane_share=big_lane_share,
+            group_major=group_major, dynamic_lane=dynamic_lane, slo_budget_s=slo_budget_s,
+            now_s=now_s)
+    _clpm_native_stats["native"] += 1
+    order, depr_idx, dyn = out
+    if dyn is not None:
+        n_single, no_arr, sf, ap, raw_b, smoothed_b = dyn
+        _dyn_lane_state[key] = smoothed_b
+        st = _dyn_lane_stats
+        st["singles_no_arrival"] += no_arr
+        st["ticks"] += 1
+        st["singles"] += n_single
+        st["sum_singleton_frac"] += sf
+        st["sum_age_pressure"] += ap
+        st["sum_raw_b"] += raw_b
+        st["sum_smoothed_b"] += smoothed_b
+        st["ticks_age_saturated"] += ap >= 1.0
+    deprioritized = {waiting_queue[i].rid for i in depr_idx}
     waiting_queue[:] = [waiting_queue[i] for i in order]
     return deprioritized

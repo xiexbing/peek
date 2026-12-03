@@ -31,6 +31,8 @@ pub type Rid = u64;
 pub type NodeId = u32;
 
 pub const ROOT: NodeId = 0;
+/// Sentinel cursor id for a `demand_step` walk that left the tree.
+pub const DEAD_CURSOR: NodeId = u32::MAX;
 
 /// Count how many leading tokens of `edge` equal those of `tokens`.
 #[inline]
@@ -403,6 +405,79 @@ impl Tree {
                     if pc < 2 { pc } else { 0 }
                 })
                 .sum::<u32>()
+    }
+
+    /// `pending_demand(&path[..b])` for every `b` in `boundaries` (ascending),
+    /// in ONE root-to-leaf walk. Equivalent to calling `pending_demand` once per
+    /// boundary, but O(len(path)) instead of O(len(boundaries) * len(path)).
+    /// Once the path diverges from the tree, every later boundary gets 0.
+    /// A boundary of 0 returns the root's count; boundaries past the path end
+    /// are treated as the full path.
+    pub fn demand_at_prefixes(&self, path: &[Token], boundaries: &[usize]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(boundaries.len());
+        let mut node = ROOT;
+        let mut consumed = 0usize; // tokens of `path` fully matched so far
+        let mut bi = 0usize;
+        // Boundaries at/below `consumed` resolve to the current node's count.
+        while bi < boundaries.len() && boundaries[bi].min(path.len()) <= consumed {
+            out.push(self.node(node).pending_count);
+            bi += 1;
+        }
+        while bi < boundaries.len() {
+            let Some(&next_tok) = path.get(consumed) else { break };
+            let Some(&child) = self.node(node).children.get(&next_tok) else { break };
+            let edge = &self.node(child).edge;
+            let common = match_edge_len(edge, &path[consumed..]);
+            let end = consumed + common;
+            // Any prefix ending inside (consumed, end] lies on this edge, so
+            // every rid in child's subtree starts with it.
+            let cnt = self.node(child).pending_count;
+            while bi < boundaries.len() && boundaries[bi].min(path.len()) <= end {
+                out.push(cnt);
+                bi += 1;
+            }
+            if common < edge.len() {
+                break; // diverged mid-edge (or path exhausted inside edge)
+            }
+            consumed = end;
+            node = child;
+        }
+        out.resize(boundaries.len(), 0);
+        out
+    }
+
+    /// One step of a resumable `pending_demand` walk. `(node, off)` is a cursor:
+    /// `off` tokens of `node`'s edge consumed (root: `(ROOT, 0)`). Consumes
+    /// `seg` and returns the new cursor plus `pending_demand` of the path so
+    /// far. `node == DEAD_CURSOR` means the path already left the tree.
+    /// Invalid/stale ids (>= arena len) are treated as dead, never panic.
+    pub fn demand_step(&self, node: NodeId, off: usize, seg: &[Token]) -> (NodeId, usize, u32) {
+        const DEAD: (NodeId, usize, u32) = (DEAD_CURSOR, 0, 0);
+        if node == DEAD_CURSOR || (node as usize) >= self.nodes.len() {
+            return DEAD;
+        }
+        let (mut node, mut off, mut i) = (node, off, 0usize);
+        if off > self.node(node).edge.len() {
+            return DEAD;
+        }
+        while i < seg.len() {
+            let edge = &self.node(node).edge;
+            if off < edge.len() {
+                let m = match_edge_len(&edge[off..], &seg[i..]);
+                if m == 0 {
+                    return DEAD;
+                }
+                off += m;
+                i += m;
+            } else {
+                let Some(&child) = self.node(node).children.get(&seg[i]) else {
+                    return DEAD;
+                };
+                node = child;
+                off = 0;
+            }
+        }
+        (node, off, self.node(node).pending_count)
     }
 
     /// Expose internal nodes for snapshot dumps. Caller must filter via
@@ -1139,5 +1214,46 @@ mod tests {
 
         assert!(t.remove(1, &toks(&[1, 2, 3])));
         assert_eq!(t.len(), 1, "only root remains");
+    }
+
+    #[test]
+    fn matches_per_boundary_pending_demand_randomized() {
+        // Small alphabet + shared stems => many splits, partial-edge ends, divergence.
+        let mut s: u64 = 0x9E3779B97F4A7C15;
+        let mut next = |m: u64| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            s % m
+        };
+        for _round in 0..200 {
+            let mut t = Tree::new();
+            let mut seqs: Vec<Vec<Token>> = Vec::new();
+            for rid in 0..(1 + next(12)) {
+                let mut v: Vec<Token> = if !seqs.is_empty() && next(2) == 0 {
+                    let base = &seqs[next(seqs.len() as u64) as usize];
+                    base[..next(base.len() as u64 + 1) as usize].to_vec()
+                } else { Vec::new() };
+                for _ in 0..next(20) { v.push(next(3) as Token); }
+                t.insert(rid, &v);
+                seqs.push(v);
+            }
+            for _q in 0..30 {
+                let mut path: Vec<Token> = if next(3) > 0 && !seqs.is_empty() {
+                    seqs[next(seqs.len() as u64) as usize].clone()
+                } else { Vec::new() };
+                for _ in 0..next(6) { path.push(next(3) as Token); }
+                let mut bounds: Vec<usize> = (0..next(6)).map(|_| next(path.len() as u64 + 1) as usize).collect();
+                bounds.sort();
+                let got = t.demand_at_prefixes(&path, &bounds);
+                let want: Vec<u32> = bounds.iter().map(|&b| t.pending_demand(&path[..b])).collect();
+                assert_eq!(got, want, "path={path:?} bounds={bounds:?}");
+                // demand_step chained over the same cut points must agree too.
+                let (mut n, mut o, mut prev) = (super::ROOT, 0usize, 0usize);
+                for (k, &b) in bounds.iter().enumerate() {
+                    let (n2, o2, d) = t.demand_step(n, o, &path[prev..b]);
+                    assert_eq!(d, want[k], "step path={path:?} bounds={bounds:?}");
+                    n = n2; o = o2; prev = b;
+                }
+            }
+        }
     }
 }

@@ -18,7 +18,7 @@ In every example below, replace `<hf-id>` with a HuggingFace model id
 
 ## 1. Online + SGLang
 
-**Install once** (Rust toolchain + conda env + sglang 0.5.9 + peek):
+**Install once** (Rust toolchain + CUDA 13 toolkit + sglang 0.5.23 + peek):
 
 ```bash
 bash scripts/install_peek_sglang.sh
@@ -122,6 +122,10 @@ PEEK_ONLINE_SCHEDULER=1 PEEK_ONLINE_CLPM=1 PEEK_ONLINE_EVICTION=1 \
 ---
 
 ## 3. Offline + SGLang
+
+> Offline mode patches sglang **0.5.9** source files and refuses any other
+> version. Use tag `v0.1.0-sglang0.5.9` and `SGLANG_VERSION=0.5.9` for this
+> section; `main` targets sglang 0.5.23 for online mode only.
 
 **Install once** (apply the source-level patches to sglang's installed files):
 

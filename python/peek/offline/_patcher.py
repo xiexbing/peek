@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 _PATCHES_DIR = Path(__file__).parent / "sglang_patches"
+_SGLANG_OFFLINE_VERSION = "0.5.9"
 _VLLM_PATCHES_DIR = Path(__file__).parent / "vllm_patches"
 
 
@@ -66,6 +67,24 @@ def patch_sglang(force: bool = False) -> bool:
 
     if not force and _is_sglang_patched():
         return True
+
+    # The source patches are written against sglang 0.5.9's files. Applying
+    # them to any other version would rewrite that install's scheduler and
+    # radix cache, so refuse (offline mode with sglang needs 0.5.9 -- see the
+    # v0.1.0-sglang0.5.9 tag).
+    try:
+        from importlib.metadata import version as _dist_version
+
+        sglang_version = _dist_version("sglang")
+    except Exception:
+        sglang_version = "unknown"
+    if not sglang_version.startswith(_SGLANG_OFFLINE_VERSION):
+        print(
+            f"peek: offline sglang patches target sglang {_SGLANG_OFFLINE_VERSION}; "
+            f"found {sglang_version}, not patching",
+            file=sys.stderr,
+        )
+        return False
 
     install_script = _PATCHES_DIR / "install.py"
     if not install_script.exists():

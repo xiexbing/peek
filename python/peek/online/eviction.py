@@ -227,7 +227,93 @@ class PeekDemandStrategy:
         return (priority, last_access)
 
 
+class _DemandMemo:
+    """Per-cache-node memo of the `_max_ancestor_demand` fold, valid for one
+    pending-tree `version()`.
+
+    Each entry stores the node's pending-tree cursor after its root path plus
+    the running (max_value, max_len, levels, stopped, cum_len). A node is
+    scored from its parent's entry by stepping ONLY its own key segment, so a
+    shared ancestor is walked once per version instead of once per leaf below
+    it -- an eviction round costs ~O(unique tokens) rather than
+    O(sum of leaf depths). Entries are validated by identity of the node's
+    `key` and `parent` (sglang node splits replace both), and the whole memo is
+    dropped whenever the pending tree mutates (cursor ids go stale)."""
+
+    __slots__ = ("tree", "version", "entries")
+    # entry: (key_obj, parent_obj, cur_node, cur_off, max_value, max_len,
+    #         levels, stopped, cum_len)
+    _ROOT = (None, None, 0, 0, 0, 0, 0, False, 0)
+
+    def __init__(self):
+        self.tree = None
+        self.version = -1
+        self.entries = {}
+
+
+_memo = _DemandMemo()
+_MEMO_MAX = 1 << 18
+
+
 def _max_ancestor_demand(node, tree) -> Tuple[int, int, int]:
+    """Max over `node`'s ancestor paths of pending_demand(path) x len(path).
+    Returns (max_value, path_len_at_max, levels_walked). Same result as
+    `_max_ancestor_demand_linear` (see its docstring for the rationale), but
+    memoized per cache node via `PendingTree.demand_step` cursors."""
+    step = getattr(tree, "demand_step", None)
+    if step is None:
+        return _max_ancestor_demand_linear(node, tree)
+    m = _memo
+    v = tree.version()
+    # Also bound the memo: entries pin key/parent objects, so an idle pending
+    # tree (no version bumps) must not keep evicted nodes alive forever.
+    if m.tree is not tree or m.version != v or len(m.entries) > _MEMO_MAX:
+        m.tree, m.version, m.entries = tree, v, {}
+    entries = m.entries
+
+    # Climb until a valid memo entry (or the root) is found.
+    chain = []
+    cur = node
+    base = _DemandMemo._ROOT
+    while True:
+        parent = getattr(cur, "parent", None)
+        if cur is None or parent is None or parent is cur:
+            break
+        key = getattr(cur, "key", None)
+        tokens = getattr(key, "token_ids", None) if key is not None else None
+        if tokens is None:
+            break
+        e = entries.get(id(cur))
+        if e is not None and e[0] is key and e[1] is parent:
+            base = e
+            break
+        chain.append((cur, key, parent, tokens))
+        cur = parent
+
+    if not chain and base is _DemandMemo._ROOT:
+        return 0, 0, 0  # no path (root / keyless node), as before
+
+    # Descend, extending the parent's fold by each node's own segment.
+    _, _, cn, co, mv, ml, lv, stopped, cum = base
+    for cur, key, parent, tokens in reversed(chain):
+        n = len(tokens)
+        if not stopped:
+            cn, co, d = step(cn, co, tokens)
+            cum += n
+            lv += 1
+            val = d * cum
+            if val > mv:
+                mv, ml = val, cum
+            # Demand is monotone non-increasing with depth: stop at 0.
+            if d == 0:
+                stopped = True
+        else:
+            cum += n
+        entries[id(cur)] = (key, parent, cn, co, mv, ml, lv, stopped, cum)
+    return mv, ml, lv
+
+
+def _max_ancestor_demand_linear(node, tree) -> Tuple[int, int, int]:
     """Walk from `node` up to root and find the ancestor with the maximum
     "tokens-at-risk" = pending_demand(ancestor_path) x len(ancestor_path).
 
@@ -247,7 +333,7 @@ def _max_ancestor_demand(node, tree) -> Tuple[int, int, int]:
 
     Returns (0, 0, 0) if node has no path.
     """
-    segments: list[list[int]] = []
+    segments = []
     cur = node
     while cur is not None and getattr(cur, "parent", None) is not None and cur.parent is not cur:
         key = getattr(cur, "key", None)
@@ -256,27 +342,42 @@ def _max_ancestor_demand(node, tree) -> Tuple[int, int, int]:
         tokens = getattr(key, "token_ids", None)
         if tokens is None:
             break
-        segments.append(list(tokens))
+        segments.append(tokens)
         cur = cur.parent
     if not segments:
         return 0, 0, 0
+    segments.reverse()
+    # Build the root->leaf path ONCE and the ancestor boundaries (cumulative
+    # segment lengths). The old per-level `ancestor = ancestor + seg` plus a
+    # root walk per level was O(levels x path_len) -- quadratic on deep agent
+    # sessions, and it ran for every evictable leaf on every eviction call.
+    path: list[int] = []
+    bounds: list[int] = []
+    for seg in segments:
+        path.extend(seg)
+        bounds.append(len(path))
+    bulk = getattr(tree, "demand_at_prefixes", None)
+    if bulk is not None:
+        demands = bulk(path, bounds)
+    else:  # duck-typed trees without the bulk walk
+        demands = []
+        for b in bounds:
+            d = tree.pending_demand(path[:b])
+            demands.append(d)
+            if d == 0:
+                break
     max_value = 0
     max_len = 0
     levels = 0
-    ancestor: list[int] = []
-    for seg in reversed(segments):
-        # extend, not `ancestor + seg`: the concatenation rebuilt the whole
-        # prefix at every level, making this quadratic in path length. Nothing
-        # retains the shorter prefixes, so mutating in place is equivalent.
-        ancestor.extend(seg)
+    for b, d in zip(bounds, demands):
         levels += 1
-        d = tree.pending_demand(ancestor)
-        value = d * len(ancestor)
+        value = d * b
         if value > max_value:
             max_value = value
-            max_len = len(ancestor)
-        # Early exit on demand collapse (monotonic: deeper paths can only
-        # have ≤ rids than shallower).
-        if d == 0 and max_value > 0:
+            max_len = b
+        # Demand is monotone non-increasing with depth: once it hits 0 every
+        # deeper level is 0 too. (Previously this only broke when
+        # max_value > 0, so all-zero leaves walked every level.)
+        if d == 0:
             break
     return max_value, max_len, levels

@@ -15,27 +15,20 @@
 """sglang integration: inject peek's demand-aware eviction strategy and keep
 peek's pending tree in sync with the scheduler's waiting queue.
 
-Gated by per-mechanism env flags so the same binary can run vanilla
-(baseline) or peek-enabled with no code changes. Any of PEEK_ONLINE_EVICTION,
-PEEK_ONLINE_SCHEDULER (or PEEK_ONLINE_CLPM / PEEK_ONLINE_LPM), or
-PEEK_ONLINE_PHASE_TRACKING activates the hook; with none set the module is a
-no-op. The legacy PEEK_ONLINE_ENABLED=1 (eviction) / =full (eviction +
-scheduling) switch is still honored:
+Gated by env var so the same binary can run vanilla (baseline) or peek-enabled
+with no code changes:
 
-    PEEK_ONLINE_SCHEDULER=1 PEEK_ONLINE_EVICTION=1 python -m sglang.launch_server ...
+    PEEK_ONLINE_ENABLED=1 python -m sglang.launch_server ...     # peek active
     python -m sglang.launch_server ...                    # vanilla baseline
 
-Integration strategy (scheduling + eviction, each independently gated):
+Integration strategy (eviction-only -- does not touch LPM scheduling):
 
-1. Monkey-patch `RadixCache.__init__` (when PEEK_ONLINE_EVICTION) to replace its
-   eviction_strategy with PeekDemandStrategy referencing a singleton
-   PendingTree.
+1. Monkey-patch `RadixCache.__init__` to replace its eviction_strategy with
+   PeekDemandStrategy referencing a singleton PendingTree.
 2. Monkey-patch `Scheduler.process_input_requests` to sync the pending tree
    against `self.waiting_queue` on every scheduler iteration. This is a
    diff-based sync -- it tolerates any sglang mutation path (append, pop,
    list-comprehension reassignment) without needing to know about each one.
-3. Monkey-patch `SchedulePolicy.calc_priority` (when PEEK_ONLINE_SCHEDULER) to
-   apply peek's LPM/cLPM ordering to the waiting queue.
 
 The singleton PendingTree is fine because a single sglang scheduler process
 owns one waiting_queue. For multi-replica deployments peek would need to be
@@ -47,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import time as _time
+from array import array as _array
 
 
 def _flag(name: str) -> bool:
@@ -130,6 +124,7 @@ _LPM_ORDER_DIFF_PATH = os.environ.get(
 # than N match_prefix calls; if peek beats peek_lpm, it's because of
 # cluster-size ordering.
 _PEEK_LPM = _flag("PEEK_ONLINE_LPM")
+_PEEK_LPM = _flag("PEEK_ONLINE_LPM")
 # PEEK_ONLINE_CLPM=1 -- cluster-LPM. Keeps peek_lpm's LPM-exact main_hit
 # primary ordering, then applies a tiebreak ladder (Lane A key):
 #   (section_id, -main_hit, -req_score, -cluster_size, arrival_ns)
@@ -158,6 +153,16 @@ _PEEK_CLPM_GROUP_MAJOR = _flag("PEEK_ONLINE_CLPM_GROUP_MAJOR")
 _PEEK_CLPM_DYNAMIC_LANE = _flag("PEEK_ONLINE_CLPM_DYNAMIC_LANE")
 # SLO budget (seconds) for the dynamic-lane age-pressure denominator.
 _PEEK_CLPM_SLO_BUDGET_S = float(os.environ.get("PEEK_ONLINE_CLPM_SLO_BUDGET_S", "2.0"))
+# Queue length past which peek_lpm bypasses to FCFS, mirroring stock sglang
+# LPM. Read once here rather than inside calc_priority: that runs on every
+# scheduler iteration, and re-reading os.environ there put an env lookup and an
+# int() parse in the hot path.
+_LPM_FB_THRESHOLD = int(
+    os.environ.get("PEEK_ONLINE_LPM_FALLBACK_THRESHOLD", "128")
+)
+# Ablation: skip the dual-walk and take the sort key from per-request matching
+# (the signal stock LPM uses). Same reason for reading it here.
+_SKIP_DUALWALK = _flag("PEEK_ONLINE_LPM_SKIP_DUALWALK")
 # PEEK_ONLINE_LAZY_MATCH_PREFIX=1 turns on the lazy variant: calc_priority uses
 # dualwalk for the sort key, and match_prefix (populating prefix_indices)
 # runs only for the top K reqs in the sorted queue. Reqs past K this tick
@@ -167,53 +172,48 @@ _PEEK_CLPM_SLO_BUDGET_S = float(os.environ.get("PEEK_ONLINE_CLPM_SLO_BUDGET_S", 
 # big win is at queue > 128, where LPM falls back to FCFS but peek keeps
 # sorting).
 _LAZY_MATCH_PREFIX = _flag("PEEK_ONLINE_LAZY_MATCH_PREFIX")
+# The dual-walk co-descends the radix cache with a cursor
+# (peek.online.cache_match.stepwise_matcher) instead of re-walking it from the
+# root for every pending edge. Same hits, so the same order. ON by default;
+# PEEK_ONLINE_DUALWALK_STEPWISE=0 restores the original full-path walk.
+# PEEK_ONLINE_DUALWALK_VERIFY=1 additionally runs the full-path walk every
+# tick and counts disagreements in _prof["dualwalk_mismatches"].
+_DUALWALK_STEPWISE = os.environ.get(
+    "PEEK_ONLINE_DUALWALK_STEPWISE", "1").lower() in ("1", "true", "yes", "on")
+_DUALWALK_VERIFY = _flag("PEEK_ONLINE_DUALWALK_VERIFY")
+# Native dual-walk: mirror sglang 0.5.23's Python tree-core structure in Rust
+# (peek.online.cache_mirror) and co-walk it with the pending tree in one native
+# call, skipped entirely when neither tree changed since the last cycle.
+# Default on; PEEK_ONLINE_CACHE_MIRROR=0 restores the Python stepwise walk.
+_CACHE_MIRROR = os.environ.get("PEEK_ONLINE_CACHE_MIRROR", "1") != "0"
+# Native Cluster-LPM ordering (PendingTree.clpm_order), identical to the Python
+# reference. Default on; PEEK_ONLINE_CLPM_NATIVE=0 restores the Python sort.
+# PEEK_ONLINE_CLPM_VERIFY=1 also runs the reference each tick and counts
+# disagreements in _prof["clpm_mismatches"].
+_CLPM_NATIVE = os.environ.get("PEEK_ONLINE_CLPM_NATIVE", "1") != "0"
+_CLPM_VERIFY = _flag("PEEK_ONLINE_CLPM_VERIFY")
+# PEEK_ONLINE_CLUSTER_VERIFY=1 checks the bulk all_cluster_info() DFS against
+# per-rid cluster_info() for every waiting request each tick; disagreements
+# count in _prof["cluster_mismatches"] (ticks checked: "cluster_verify_ticks").
+_CLUSTER_VERIFY = _flag("PEEK_ONLINE_CLUSTER_VERIFY")
 _LAZY_K = int(os.environ.get("PEEK_ONLINE_LAZY_K", "128"))
+# The per-request match_prefix loop in calc_priority is skipped whenever the
+# dual-walk supplies the sort key: sglang (0.5.9) re-runs match_prefix for each
+# request it actually admits (Req.init_next_round_input, called just before
+# PrefillAdder.add_one_req), so prefix_indices set here are overwritten before
+# admission reads them. PEEK_ONLINE_EAGER_MATCH_PREFIX=1 restores the old
+# always-match behaviour (A/B for overhead and ordering parity).
+_EAGER_MATCH_PREFIX = _flag("PEEK_ONLINE_EAGER_MATCH_PREFIX")
 
 # Any peek machinery active -> need sync and install (phase tracking is
 # cheap enough that we install the sync hook whenever it's requested, even
 # if no scheduler/eviction override is on -- baseline LPM runs get phase
 # data this way).
 _ENABLED = _EVICTION or _SCHEDULER or _PHASE_TRACKING
-# Any mechanism that patches the scheduler -> need the scheduling hook.
-_SCHEDULE = _SCHEDULER
 
 _PROFILE = _flag("PEEK_ONLINE_PROFILE")
 _VALIDATE = _flag("PEEK_ONLINE_VALIDATE")
 
-# Queue length past which peek_lpm bypasses to FCFS, mirroring stock sglang
-# LPM. Read once here rather than inside calc_priority: that runs on every
-# scheduler iteration, and re-reading os.environ there put an env lookup and an
-# int() parse in the hot path.
-_LPM_FB_THRESHOLD = int(
-    os.environ.get("PEEK_ONLINE_LPM_FALLBACK_THRESHOLD", "128")
-)
-# Ablation: skip the dualwalk and fall back to len(r.prefix_indices) as the
-# sort key. Same reason for reading it here.
-_SKIP_DUALWALK = _flag("PEEK_ONLINE_LPM_SKIP_DUALWALK")
-
-# Flags for mechanisms that no longer exist. PEEK_ONLINE_DECODE_AWARE drove the
-# legacy scoring path's decode-budget admission; PEEK_ONLINE_KV_BUDGET* gated
-# commitment-based admission control, which relied on PEEK_ONLINE_PREDICT_DECODE*
-# (the per-cluster decode-length EWMA). Both mechanisms are gone, so all of these
-# are no-ops. Warn rather than silently accept: a sweep script still setting them
-# would otherwise report vanilla numbers under a peek-sounding label.
-_DEAD_FLAGS = (
-    "PEEK_ONLINE_DECODE_AWARE",
-    "PEEK_ONLINE_KV_BUDGET",
-    "PEEK_ONLINE_KV_BUDGET_MARGIN",
-    "PEEK_ONLINE_PREDICT_DECODE",
-    "PEEK_ONLINE_PREDICT_MIN_SAMPLES",
-    "PEEK_ONLINE_PREDICT_SAFETY",
-)
-_dead_set = [name for name in _DEAD_FLAGS if os.environ.get(name)]
-if _dead_set:
-    import warnings
-    warnings.warn(
-        "peek: ignoring removed env flag(s) %s -- decode-length prediction and "
-        "KV-budget admission control were part of the removed scoring path. "
-        "Remove from launch env." % ", ".join(_dead_set),
-        stacklevel=2,
-    )
 _VALIDATE_PATH = os.environ.get(
     "PEEK_ONLINE_VALIDATE_PATH", "/tmp/peek_validate_{pid}.json"
 )
@@ -237,12 +237,83 @@ _prof: dict = {
     "insert_calls": 0, "insert_ns": 0,
     "discard_calls": 0, "discard_ns": 0,
     "calc_priority_calls": 0, "calc_priority_fallbacks": 0, "calc_priority_ns": 0,
+    # Breakdown of calc_priority_ns: per-request match_prefix loop, dual-walk,
+    # and the cLPM/LPM sort. dualwalk_mismatches counts verify-mode ticks
+    # where the stepwise and full-path dual-walks disagreed (must stay 0).
+    "match_prefix_ns": 0, "dualwalk_ns": 0, "sort_ns": 0,
+    "dualwalk_mismatches": 0,
+    "mirror_walks": 0, "mirror_reused": 0, "mirror_fallbacks": 0,
+    "mirror_mismatches": 0, "clpm_verify_ticks": 0, "clpm_mismatches": 0,
+    "cluster_verify_ticks": 0, "cluster_mismatches": 0,
+    # Disagg-prefill queue split (see _pending_reqs). bootstrap_len/waiting_len
+    # are sampled on every slow-path sync; their ratio tells you where the
+    # backlog actually sits in a PD deployment.
+    "pd_sync_calls": 0, "pd_bootstrap_len_sum": 0, "pd_waiting_len_sum": 0,
 }
+
+# In SGLang's disaggregated PREFILL role, Scheduler.process_input_requests does
+# NOT append arrivals to waiting_queue -- it hands them to
+# disagg_prefill_bootstrap_queue, and they only reach waiting_queue once the KV
+# bootstrap handshake with a decode worker completes (scheduler.py, the
+# `elif self.disaggregation_mode == DisaggregationMode.PREFILL` branch). The
+# real pending backlog therefore lives in the bootstrap queue: syncing only
+# waiting_queue makes peek's tree see a near-empty queue (measured: 3 inserts
+# across a 400-request run; DLPM saw mean queue depth 1.01).
+#
+# Set PEEK_ONLINE_PD_BOOTSTRAP_SYNC=0 to restore the waiting_queue-only view.
+_PD_BOOTSTRAP_SYNC = os.environ.get(
+    "PEEK_ONLINE_PD_BOOTSTRAP_SYNC", "1"
+).lower() not in ("0", "false", "no", "off")
+
+
+def _pending_reqs(scheduler):
+    """The requests peek should treat as PENDING for demand/eviction purposes.
+
+    Non-disaggregated (DisaggregationMode.NULL): exactly scheduler.waiting_queue,
+    unchanged.
+
+    Disaggregated PREFILL: waiting_queue + disagg_prefill_bootstrap_queue.queue,
+    deduped by rid, waiting_queue first (those arrived earlier -- they have
+    already bootstrapped). Returns a list; callers treat it as a set of rids.
+
+    NOTE: this widens peek's *demand* signal only. calc_priority is handed
+    sglang's waiting_queue by the engine and can only reorder requests that are
+    actually runnable, so peek's scheduling half still sees just the
+    post-bootstrap residue in PD mode. Eviction reads through here and does get
+    the full picture.
+    """
+    wq = scheduler.waiting_queue
+    if not _PD_BOOTSTRAP_SYNC:
+        return wq
+    bq = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+    bootstrap = getattr(bq, "queue", None) if bq is not None else None
+    if not bootstrap:
+        return wq
+    if _PROFILE:
+        _prof["pd_sync_calls"] += 1
+        _prof["pd_bootstrap_len_sum"] += len(bootstrap)
+        _prof["pd_waiting_len_sum"] += len(wq)
+    seen = {req.rid for req in wq}
+    combined = list(wq)
+    for req in bootstrap:
+        if req.rid not in seen:
+            seen.add(req.rid)
+            combined.append(req)
+    return combined
 
 
 def _install() -> None:
     """Install monkey-patches. Called lazily only when PEEK_ONLINE_ENABLED is set so
     importing this module in a vanilla run is a no-op beyond the env check."""
+    # sglang 0.5.23: the default tree_cache is UnifiedRadixCache on a tree core
+    # whose backend defaults to "rust". peek's demand-aware eviction plugs in
+    # through UnifiedTreeCore.eviction_strategy.get_priority(), which ONLY the
+    # PYTHON tree core consults (the Rust core decides victims internally and
+    # exposes no dynamic-score hook). So when peek is active, pin the Python
+    # tree core. setdefault lets an explicit override still win. Measured tax
+    # vs the Rust core is ~1% TTFT / <1% throughput on 24B/H100 (GPU-bound).
+    if _EVICTION or _SCHEDULER:
+        os.environ.setdefault("SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND", "python")
     from peek import PendingTree, PeekDemandStrategy
 
     peek_tree = PendingTree()
@@ -253,18 +324,16 @@ def _install() -> None:
     # pick_ts:   wall-clock when the scheduler pulls it out of waiting
     #            (waiting_queue diff transitions rid from present -> absent).
     # Using time.time() so the client can match against its own wall-clock.
-    #
-    # Deliberately unbounded: this IS the run's measurement record, read whole
-    # by the client after the run. Nothing in the hot path may iterate it --
-    # look rids up individually instead.
     _phase_timings: dict = {}
+    # arrive_ts of CURRENTLY pending rids only (the sort's input). Same values
+    # as _phase_timings[rid]["arrive_ts"], without scanning every rid ever seen.
+    _pending_arrive: dict = {}
     # string rid -> u64 interned rid (peek speaks u64, sglang uses strings),
     # plus the reverse map so a departing rid can be evicted from both without
     # scanning. Unlike _phase_timings these are pure working state: only rids
     # currently in the waiting queue are ever looked up, so they are pruned in
-    # _sync as rids leave. Without that they would grow for the life of the
-    # server. _counter never rewinds, so a retracted rid that comes back is
-    # assigned a fresh id and cannot collide with its own stale tree entry.
+    # _sync as rids leave. _counter never rewinds, so a retracted rid that comes
+    # back is assigned a fresh id and cannot collide with its own stale entry.
     rid_interner: dict[str, int] = {}
     _rid_unintern: dict[int, str] = {}
     _counter = [0]
@@ -296,6 +365,35 @@ def _install() -> None:
             _log.warning("peek: injected PeekDemandStrategy into RadixCache")
 
         RadixCache.__init__ = _patched_radix_init
+
+        # sglang 0.5.23 native path: the default tree_cache is UnifiedRadixCache,
+        # whose Python tree core (UnifiedTreeCore, pinned above) builds its
+        # eviction heap keyed by `eviction_strategy.get_priority(node)` (see
+        # components/full.py _evict_device_start). Override that strategy with
+        # peek's demand-aware one — UnifiedTreeNode carries .key/.parent/
+        # .last_access_time, exactly what PeekDemandStrategy.get_priority walks,
+        # so no node-shape changes are needed. This is the UnifiedRadixCache
+        # analogue of the RadixCache.__init__ patch above; whichever cache the
+        # server instantiates gets peek's eviction.
+        try:
+            from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+                UnifiedTreeCore,
+            )
+
+            _orig_utc_init = UnifiedTreeCore.__init__
+
+            def _patched_utc_init(self, *a, **k):
+                _orig_utc_init(self, *a, **k)
+                self.eviction_strategy = PeekDemandStrategy(peek_tree)
+                _log.warning(
+                    "peek: injected PeekDemandStrategy into UnifiedTreeCore "
+                    "(0.5.23 native radix cache)"
+                )
+
+            UnifiedTreeCore.__init__ = _patched_utc_init
+
+        except Exception:  # pragma: no cover - older sglang without unified core
+            _log.debug("peek: UnifiedTreeCore unavailable; native-core eviction inject skipped")
 
         # Per-victim eviction trace: log first N evictions' chosen victim with
         # its (demandxdepth, path_len, access_time). Lets us verify that heap
@@ -373,16 +471,20 @@ def _install() -> None:
 
     # Cache of last-seen {rid_str} to short-circuit when the queue hasn't changed.
     _last_rids: set = set()
+    _mirror_memo: list = [None, None]   # [(pending_ver, mirror_ver), hits]
+    _mirror_warned: list = [False]
 
     def _sync(scheduler) -> None:
-        """Diff peek tree against scheduler.waiting_queue and bring it in sync.
+        """Diff peek tree against the scheduler's pending requests and bring it
+        in sync. `_pending_reqs` resolves to waiting_queue normally, and to
+        waiting_queue + disagg_prefill_bootstrap_queue in the PD prefill role.
 
-        Fast path: if the waiting_queue's rid set hasn't changed since last
-        sync, skip all work. Common case in a busy event loop where peek's
-        scheduling hook runs on every iteration but the queue only changes
-        when arrivals/picks happen."""
+        Fast path: if the pending rid set hasn't changed since last sync, skip
+        all work. Common case in a busy event loop where peek's scheduling hook
+        runs on every iteration but the queue only changes when arrivals/picks
+        happen."""
         t0 = _time.perf_counter_ns() if _PROFILE else 0
-        wq = scheduler.waiting_queue
+        wq = _pending_reqs(scheduler)
         # Fast path: identical set of rids -> nothing changed.
         if len(wq) == len(_last_rids):
             current_strs = {req.rid for req in wq}
@@ -402,14 +504,34 @@ def _install() -> None:
             rid_int = _intern(req.rid)
             current_ints.add(rid_int)
             if rid_int not in _seen_this_session:
-                tokens = list(req.origin_input_ids) + list(req.output_ids or [])
+                # Timer starts BEFORE the token list is materialised: that
+                # concat (4096+ ints on W1 cell C) exists solely to feed the
+                # pending trie, so it is part of peek's per-request cost. It
+                # used to be excluded, which understated Part A in peek's
+                # favour -- and on long-prefix cells it is the dominant term,
+                # not a rounding error.
                 if _PROFILE:
                     t1 = _time.perf_counter_ns()
-                try:
-                    peek_tree.insert(rid_int, tokens)
-                except ValueError:
-                    peek_tree.discard(rid_int)
-                    peek_tree.insert(rid_int, tokens)
+                _oi, _oo = req.origin_input_ids, req.output_ids
+                if (type(_oi) is _array
+                        and _oi.typecode == "q"
+                        and (not _oo or (type(_oo) is _array and _oo.typecode == "q"))):
+                    # sglang 0.5.23 stores token ids as array('q'): hand the raw
+                    # buffers to Rust (one memcpy each) instead of building a
+                    # Python list of every prompt token.
+                    _ob = _oo.tobytes() if _oo else b""
+                    try:
+                        peek_tree.insert_i64_bytes(rid_int, _oi.tobytes(), _ob)
+                    except ValueError:
+                        peek_tree.discard(rid_int)
+                        peek_tree.insert_i64_bytes(rid_int, _oi.tobytes(), _ob)
+                else:
+                    tokens = list(_oi) + list(_oo or [])
+                    try:
+                        peek_tree.insert(rid_int, tokens)
+                    except ValueError:
+                        peek_tree.discard(rid_int)
+                        peek_tree.insert(rid_int, tokens)
                 if _PROFILE:
                     _prof["insert_calls"] += 1
                     _prof["insert_ns"] += _time.perf_counter_ns() - t1
@@ -418,26 +540,30 @@ def _install() -> None:
                 # the waiting queue via this scheduler's sync).
                 if _PHASE_TRACKING:
                     _phase_timings[req.rid] = {"arrive_ts": now_wall}
+                    _pending_arrive[req.rid] = now_wall
         for rid_int in list(_seen_this_session):
             if rid_int not in current_ints:
                 if _PROFILE:
                     t1 = _time.perf_counter_ns()
                 peek_tree.discard(rid_int)
-                if _PROFILE:
-                    _prof["discard_calls"] += 1
-                    _prof["discard_ns"] += _time.perf_counter_ns() - t1
-                _seen_this_session.discard(rid_int)
                 # Drop the interner entry too -- the rid is gone from the queue
                 # and only queued rids are ever interned or looked up. Keeping
                 # it would leak one entry per request for the server's lifetime.
                 _departed = _rid_unintern.pop(rid_int, None)
                 if _departed is not None:
                     rid_interner.pop(_departed, None)
-        # Phase: rids that were in last_rids but are no longer in wq were
+                if _PROFILE:
+                    _prof["discard_calls"] += 1
+                    _prof["discard_ns"] += _time.perf_counter_ns() - t1
+                _seen_this_session.discard(rid_int)
+        # Phase: rids that were in last_rids but are no longer pending were
         # picked by the scheduler (pulled from waiting -> running batch) or
-        # aborted. Record pick_ts. Works off the string rid set directly.
+        # aborted. In PD prefill this now fires on the bootstrap->pick
+        # transition, so arrive_ts..pick_ts covers bootstrap wait too.
+        # Works off the string rid set directly.
         if _PHASE_TRACKING:
             for rid_str in _last_rids - current_strs:
+                _pending_arrive.pop(rid_str, None)
                 slot = _phase_timings.get(rid_str)
                 if slot is not None and "pick_ts" not in slot:
                     slot["pick_ts"] = now_wall
@@ -455,10 +581,11 @@ def _install() -> None:
 
     def _validate_sync(scheduler) -> None:
         """After _sync, verify the invariant: peek.tree tracks EXACTLY the rids
-        in scheduler.waiting_queue, with matching tokens. Counts mismatches by
+        `_pending_reqs` reports (waiting_queue, plus the disagg bootstrap queue
+        in the PD prefill role), with matching tokens. Counts mismatches by
         category and logs the first occurrence. Cheap -- one pass over queue,
         plus one peek.tokens() lookup per rid."""
-        wq = scheduler.waiting_queue
+        wq = _pending_reqs(scheduler)
         wq_ints = set()
         # Build wq_ints and check every waiting rid is in peek with correct tokens.
         token_mismatches = 0
@@ -512,17 +639,20 @@ def _install() -> None:
 
     _orig_get_next_batch = Scheduler.get_next_batch_to_run
 
-    def _patched_get_next_batch(self):
+    def _patched_get_next_batch(self, *args, **kwargs):
+        # sglang 0.5.23: get_next_batch_to_run(self, running_batch, last_batch)
+        # -> NextBatchPlan. Forward whatever the engine passes and return its
+        # result unchanged; only the pre-pick sync side effect is needed here.
         _sync(self)
         if _VALIDATE:
             _validate_sync(self)
-        return _orig_get_next_batch(self)
+        return _orig_get_next_batch(self, *args, **kwargs)
 
     Scheduler.get_next_batch_to_run = _patched_get_next_batch
 
     _log.warning(
         "peek: installed hooks on RadixCache.__init__, "
-        "Scheduler.process_input_requests, Scheduler.get_next_batch_to_run"
+        "Scheduler.process_input_requests, Scheduler.get_next_batch_to_run",
     )
 
     # --- 4. Scheduler policy ------------------------------------------------
@@ -531,6 +661,28 @@ def _install() -> None:
     # split via peek's pending tree (replaces sglang's throwaway aux tree),
     # cluster-size pioneer ordering, no >128 FCFS fallback.
 
+    if _SCHEDULER and _CACHE_MIRROR:
+        # Native dual-walk: every Python tree core gets a structural mirror at
+        # construction (independent of the eviction axis).
+        try:
+            from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+                UnifiedTreeCore as _UTC,
+            )
+            _orig_utc_init_m = _UTC.__init__
+
+            def _utc_init_mirror(self, *a, **k):
+                _orig_utc_init_m(self, *a, **k)
+                try:
+                    from peek.online import cache_mirror as _cm
+                    _cm.attach(self)
+                except Exception as _e:
+                    _log.warning("peek: cache mirror unavailable (%s); "
+                                 "Python dual-walk in use", _e)
+
+            _UTC.__init__ = _utc_init_mirror
+        except ImportError:
+            pass  # sglang 0.5.12: no UnifiedTreeCore -> Python dual-walk
+
     if _SCHEDULER:
         from sglang.srt.managers.schedule_policy import (
             SchedulePolicy,
@@ -538,14 +690,22 @@ def _install() -> None:
             IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD,
             IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD,
         )
-        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
-        from sglang.srt.mem_cache.radix_cache import RadixKey
+        # sglang 0.5.23 canonical per-request match-and-adopt helper: matches
+        # token_ids against tree_cache and populates req.prefix_len + last_node/
+        # best_match_node/host-hit fields (the replacement for the old manual
+        # match_prefix + Req.prefix_indices assignment).
+        from sglang.srt.mem_cache.common import match_kv_cache as _match_kv_cache
         from peek.online.lpm_integration import peek_sort_inplace
 
         _orig_calc_priority = SchedulePolicy.calc_priority
-        _peek_call_count = [0]
 
-        def _patched_calc_priority(self, waiting_queue, running_batch=None):
+        def _patched_calc_priority(self, waiting_queue, running_batch=None,
+                                   *args, **kwargs):
+            # sglang 0.5.23 added a 3rd param `processed_tokens: int = 0` and
+            # changed the return type bool->None. *args/**kwargs forward that
+            # (and any future param) to the original transparently. Our own
+            # return value is ignored by the 0.5.23 caller; we keep the historic
+            # `return True` below for 0.5.12 parity (harmless on 0.5.23).
             tcp = _time.perf_counter_ns() if _PROFILE else 0
             # Only override when LPM is the configured policy. Other policies
             # (FCFS, DFS_WEIGHT, LOF, RANDOM) delegate to sglang's original.
@@ -554,7 +714,8 @@ def _install() -> None:
                     _prof["calc_priority_calls"] += 1
                     _prof["calc_priority_fallbacks"] += 1
                     _prof["calc_priority_ns"] += _time.perf_counter_ns() - tcp
-                return _orig_calc_priority(self, waiting_queue, running_batch)
+                return _orig_calc_priority(self, waiting_queue, running_batch,
+                                           *args, **kwargs)
 
             # Stock sglang LPM bypasses to FCFS when the queue is long -- both
             # because scheduler overhead grows super-linearly AND because LPM's
@@ -572,40 +733,11 @@ def _install() -> None:
                 # stable noop-sort is a safe no-op equivalent to FCFS.
                 return
 
-            # match_prefix population strategy:
-            #   - Lazy mode (PEEK_ONLINE_LAZY_MATCH_PREFIX=1): skip here; we'll
-            #     populate only the top-K reqs AFTER sorting. Saves work
-            #     when queue > K; the sort key comes from the dualwalk below
-            #     which doesn't need prefix_indices.
-            #   - Default (eager): populate all reqs up front. Required if
-            #     downstream considers reqs past K and expects populated
-            #     prefix_indices.
-            if not _LAZY_MATCH_PREFIX:
-                for r in waiting_queue:
-                    prefix_ids = list(r.origin_input_ids) + list(r.output_ids or [])
-                    mr = self.tree_cache.match_prefix(
-                        MatchPrefixParams(
-                            key=RadixKey(token_ids=prefix_ids, extra_key=r.extra_key),
-                        )
-                    )
-                    (
-                        r.prefix_indices,
-                        r.last_node,
-                        r.last_host_node,
-                        r.host_hit_length,
-                    ) = (
-                        mr.device_indices,
-                        mr.last_device_node,
-                        mr.last_host_node,
-                        mr.host_hit_length,
-                    )
-
             # Dualwalk over peek's pending tree alongside sglang's radix
             # cache: one pass that computes main_hit per rid. Replaces LPM's
-            # N per-req match_prefix walks for the sort-key signal. We still
-            # rely on the match_prefix calls above to populate prefix_indices
-            # (downstream admission needs device indices, not just lengths),
-            # but the dualwalk result is the primary signal for sorting.
+            # N per-req match_prefix walks for the sort-key signal. Admission
+            # does not need prefix_indices from here: sglang re-matches each
+            # request it admits (see _EAGER_MATCH_PREFIX).
             #
             # PEEK_ONLINE_LPM_SKIP_DUALWALK=1 -- ablation flag: skip the dualwalk and
             # fall back to len(r.prefix_indices) as the sort key (same signal
@@ -614,62 +746,129 @@ def _install() -> None:
             cache_root = getattr(self.tree_cache, "root_node", None)
             rid_to_int = {r.rid: _intern(r.rid) for r in waiting_queue}
             dualwalk_hits = None
-            if cache_root is not None and not _SKIP_DUALWALK:
-                def _cache_match(tokens):
-                    cur = cache_root
-                    consumed = 0
-                    while consumed < len(tokens):
-                        first = tokens[consumed]
-                        children = getattr(cur, "children", {})
-                        child = children.get(first)
-                        if child is None:
-                            return consumed
-                        edge = list(child.key.token_ids)
-                        rem = tokens[consumed:]
-                        common = 0
-                        for a, b in zip(edge, rem):
-                            if a != b:
-                                break
-                            common += 1
-                        consumed += common
-                        if common < len(edge):
-                            return consumed
-                        cur = child
-                    return consumed
+            tdw = _time.perf_counter_ns() if _PROFILE else 0
+            _mirror = None
+            if _CACHE_MIRROR and not _SKIP_DUALWALK:
+                _mirror = getattr(getattr(self.tree_cache, "tree_core", None),
+                                  "_peek_mirror", None)
+                if _mirror is not None and _mirror.broken() is not None:
+                    if not _mirror_warned[0]:
+                        _mirror_warned[0] = True
+                        _log.warning("peek: cache mirror stopped tracking (%s); "
+                                     "Python dual-walk in use", _mirror.broken())
+                    _mirror = None
+                    _prof["mirror_fallbacks"] += 1
+            if _mirror is not None:
+                _mk = (peek_tree.version(), _mirror.version())
+                if _mirror_memo[0] == _mk:
+                    dualwalk_hits = _mirror_memo[1]
+                    _prof["mirror_reused"] += 1
+                else:
+                    dualwalk_hits = peek_tree.compute_main_hits_mirror(_mirror)
+                    _mirror_memo[0], _mirror_memo[1] = _mk, dualwalk_hits
+                    _prof["mirror_walks"] += 1
+                if _DUALWALK_VERIFY and cache_root is not None:
+                    from peek.online.cache_match import stepwise_matcher
+                    _st, _rc = stepwise_matcher(cache_root)
+                    _ref = peek_tree.compute_main_hits_stepwise(_st, _rc, 1)
+                    if _ref != dualwalk_hits:
+                        _prof["mirror_mismatches"] += 1
+                        _log.warning(
+                            "peek: native mirror dual-walk disagrees with the "
+                            "Python walk on %d rids",
+                            sum(1 for k in _ref if _ref[k] != dualwalk_hits.get(k)))
+            elif cache_root is not None and not _SKIP_DUALWALK:
+                from peek.online.cache_match import (
+                    full_path_matcher, stepwise_matcher,
+                )
                 try:
                     # min_pending_count=1 walks every edge exactly (LPM-faithful
                     # -- every req's prefix length is computed as if queried
                     # individually, no approximation).
-                    dualwalk_hits = peek_tree.compute_main_hits(_cache_match, 1)
+                    # An extension built before compute_main_hits_stepwise
+                    # existed would raise AttributeError below and silently
+                    # fall back to a prefix_indices sort key (a different
+                    # order); use the full-path walk instead.
+                    if _DUALWALK_STEPWISE and hasattr(
+                            peek_tree, "compute_main_hits_stepwise"):
+                        step, root_cursor = stepwise_matcher(cache_root)
+                        dualwalk_hits = peek_tree.compute_main_hits_stepwise(
+                            step, root_cursor, 1)
+                        if _DUALWALK_VERIFY:
+                            ref = peek_tree.compute_main_hits(
+                                full_path_matcher(cache_root), 1)
+                            if ref != dualwalk_hits:
+                                _prof["dualwalk_mismatches"] += 1
+                                _log.warning(
+                                    "peek: stepwise dualwalk disagrees with "
+                                    "full-path walk on %d rids",
+                                    sum(1 for k in ref
+                                        if ref[k] != dualwalk_hits.get(k)))
+                    else:
+                        dualwalk_hits = peek_tree.compute_main_hits(
+                            full_path_matcher(cache_root), 1)
                 except Exception as _e:
                     _log.warning("peek: dualwalk failed (%s); falling back to "
                                  "prefix_indices-based sort key", _e)
+            if _PROFILE:
+                _prof["dualwalk_ns"] += _time.perf_counter_ns() - tdw
+
+            # Per-request match_prefix: only when the sort key must come from
+            # prefix_indices (dual-walk skipped or failed), when the LPM-order
+            # validator replays sglang's own sort, or when forced for A/B.
+            _need_eager = (
+                _EAGER_MATCH_PREFIX
+                or dualwalk_hits is None
+                or (_VALIDATE_LPM_ORDER and _PEEK_LPM)
+            )
+            tmp = _time.perf_counter_ns() if _PROFILE else 0
+            if _need_eager and not _LAZY_MATCH_PREFIX:
+                for r in waiting_queue:
+                    # 0.5.23: adopt the match the canonical way. Sets r.prefix_len
+                    # (int) + r.last_node/best_match_node/host-hit fields; indices
+                    # are derived from last_node at allocation (Req.prefix_indices
+                    # and MatchResult.device_indices were both removed).
+                    _match_kv_cache(r, self.tree_cache)
+            if _PROFILE:
+                _prof["match_prefix_ns"] += _time.perf_counter_ns() - tmp
+            if dualwalk_hits is None:
+                # sglang 0.5.23 native UnifiedRadixCache exposes no root_node to
+                # co-descend, so the dualwalk is unavailable. main_hit is then the
+                # resident matched-prefix length that the eager match_kv_cache
+                # block above adopted onto each req as Req.prefix_len — which is
+                # exactly LPM's signal (device_prefix_len), just computed per-req
+                # instead of in one tree co-walk. (Re-adding a native dualwalk via
+                # tree_core.root_node_handle()/node_by_id() is a later optimization.)
+                dualwalk_hits = {
+                    rid_to_int[r.rid]: int(getattr(r, "prefix_len", 0) or 0)
+                    for r in waiting_queue
+                }
+            if _CLUSTER_VERIFY:
+                bulk = peek_tree.all_cluster_info()
+                bad = sum(1 for rid_int in rid_to_int.values()
+                          if bulk.get(rid_int) != peek_tree.cluster_info(rid_int))
+                _prof["cluster_verify_ticks"] += 1
+                if bad:
+                    _prof["cluster_mismatches"] += 1
+                    _log.warning(
+                        "peek: all_cluster_info disagrees with per-rid "
+                        "cluster_info on %d rids", bad)
 
             # Peek-native LPM sort: LPM-faithful order (-main_hit, is_depr,
             # rid) driven by dualwalk; in-batch deprio via peek cluster_info.
             # With PEEK_ONLINE_LPM=1, use single-scalar key that's byte-identical
             # to sglang's _sort_by_longest_prefix -- the whole sort runs in
             # Rust via _core.lpm_sort_order.
+            tsort = _time.perf_counter_ns() if _PROFILE else 0
             if _VALIDATE_LPM_ORDER and _PEEK_LPM:
                 _validation_queue_snapshot = list(waiting_queue)
             if _PEEK_CLPM:
                 # Cluster-LPM: arrival-bucket + section + tiebreak ladder.
-                from peek.online.lpm_integration import peek_clpm_sort_inplace
-                # Build from the waiting queue, NOT from _phase_timings: that
-                # dict is the run's whole measurement record (every rid ever
-                # seen), so iterating it here would cost O(all requests
-                # processed) on every scheduler tick. Only queued rids are read.
-                arr_ts_map = None
-                if _PHASE_TRACKING:
-                    arr_ts_map = {}
-                    for _r in waiting_queue:
-                        _slot = _phase_timings.get(_r.rid)
-                        if _slot is not None and "arrive_ts" in _slot:
-                            arr_ts_map[_r.rid] = _slot["arrive_ts"]
-                _peek_depr = peek_clpm_sort_inplace(
-                    waiting_queue,
-                    rid_to_int,
-                    peek_tree,
+                from peek.online.lpm_integration import (
+                    peek_clpm_sort_inplace, peek_clpm_sort_native,
+                )
+                arr_ts_map = _pending_arrive if _PHASE_TRACKING else None
+                _clpm_kw = dict(
                     check_threshold=IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD,
                     deprioritize_threshold=IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD,
                     main_hits=dualwalk_hits,
@@ -680,6 +879,26 @@ def _install() -> None:
                     dynamic_lane=_PEEK_CLPM_DYNAMIC_LANE,
                     slo_budget_s=_PEEK_CLPM_SLO_BUDGET_S,
                 )
+                if _CLPM_VERIFY:
+                    # One clock for both calls: the age terms read `now`.
+                    _clpm_kw["now_s"] = _time.time()
+                    # Reference on a copy, with the controller state saved and
+                    # restored so the live (native) call sees the same inputs.
+                    import peek.online.lpm_integration as _li
+                    _st = dict(_li._dyn_lane_state); _ss = dict(_li._dyn_lane_stats)
+                    _ref_q = list(waiting_queue)
+                    _ref_d = peek_clpm_sort_inplace(_ref_q, rid_to_int, peek_tree, **_clpm_kw)
+                    _li._dyn_lane_state.clear(); _li._dyn_lane_state.update(_st)
+                    _li._dyn_lane_stats.clear(); _li._dyn_lane_stats.update(_ss)
+                _sort_fn = peek_clpm_sort_native if _CLPM_NATIVE else peek_clpm_sort_inplace
+                _peek_depr = _sort_fn(waiting_queue, rid_to_int, peek_tree, **_clpm_kw)
+                if _CLPM_VERIFY:
+                    _prof["clpm_verify_ticks"] += 1
+                    if ([r.rid for r in _ref_q] != [r.rid for r in waiting_queue]
+                            or set(_ref_d) != set(_peek_depr)):
+                        _prof["clpm_mismatches"] += 1
+                        _log.warning("peek: native cLPM order disagrees with the "
+                                     "Python reference (queue=%d)", len(waiting_queue))
             else:
                 _peek_depr = peek_sort_inplace(
                     waiting_queue,
@@ -690,11 +909,13 @@ def _install() -> None:
                     # Honor PEEK_ONLINE_RANK_BY_SIZE (default on): rank pioneers
                     # by cluster size. Set the flag to 0 for byte-exact stock
                     # LPM order in A/B runs. peek_lpm_sort forces plain LPM
-                    # regardless (it takes the Rust fast path below).
+                    # regardless (it takes the Rust fast path).
                     rank_by_cluster_size=_RANK_BY_SIZE,
                     main_hits=dualwalk_hits,
                     peek_lpm_sort=_PEEK_LPM,
                 )
+            if _PROFILE:
+                _prof["sort_ns"] += _time.perf_counter_ns() - tsort
             if _VALIDATE_LPM_ORDER and _PEEK_LPM:
                 # Re-sort a COPY of the pre-sort queue using sglang's own
                 # _sort_by_longest_prefix with peek's deprio set. If the
@@ -747,29 +968,12 @@ def _install() -> None:
                 k = min(len(waiting_queue), _LAZY_K)
                 for i in range(k):
                     r = waiting_queue[i]
-                    # Skip if already populated by a prior call this tick.
-                    pi = getattr(r, "prefix_indices", None)
-                    if pi is not None and len(pi) > 0:
+                    # Skip if already matched this tick (prefix_len>0 set by a
+                    # prior match_kv_cache call). 0.5.23: no prefix_indices.
+                    if int(getattr(r, "prefix_len", 0) or 0) > 0:
                         continue
-                    prefix_ids = list(r.origin_input_ids) + list(r.output_ids or [])
-                    mr = self.tree_cache.match_prefix(
-                        MatchPrefixParams(
-                            key=RadixKey(token_ids=prefix_ids, extra_key=r.extra_key),
-                        )
-                    )
-                    (
-                        r.prefix_indices,
-                        r.last_node,
-                        r.last_host_node,
-                        r.host_hit_length,
-                    ) = (
-                        mr.device_indices,
-                        mr.last_device_node,
-                        mr.last_host_node,
-                        mr.host_hit_length,
-                    )
+                    _match_kv_cache(r, self.tree_cache)
 
-            _peek_call_count[0] += 1
             if _PROFILE:
                 _prof["calc_priority_calls"] += 1
                 _prof["calc_priority_ns"] += _time.perf_counter_ns() - tcp
@@ -853,11 +1057,22 @@ def _install() -> None:
         _profile_path = _profile_path_template.format(pid=os.getpid())
 
         def _dump_loop():
+            # ATOMIC write (temp + os.replace). A plain open(path,"w") on a 2 s
+            # timer can be killed by the driver's pkill between truncate and
+            # write, leaving a 0-byte profile -- 2 of 89 files in the
+            # 2026-07-26 campaign, one of which was an arm's only profile.
+            _tmp = f"{_profile_path}.{os.getpid()}.tmp"
             while True:
                 try:
                     snapshot = dict(_prof)
-                    with open(_profile_path, "w") as f:
+                    from peek.online.lpm_integration import (
+                        _dyn_lane_stats, _clpm_native_stats,
+                    )
+                    snapshot["dyn_lane"] = dict(_dyn_lane_stats)
+                    snapshot["clpm_native"] = dict(_clpm_native_stats)
+                    with open(_tmp, "w") as f:
                         _json.dump(snapshot, f)
+                    os.replace(_tmp, _profile_path)
                 except Exception:
                     pass
                 _time.sleep(2.0)

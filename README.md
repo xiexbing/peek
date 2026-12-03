@@ -21,6 +21,29 @@ PEEK ships **two operating modes**:
 Both modes share the same companion paper (online mode is the focus of
 the submitted paper; offline mode is documented in Appendix~A).
 
+## Engine versions
+
+| mode | engine | version on `main` |
+| ---- | ------ | ----------------- |
+| `peek.online` | SGLang | **0.5.23** (CUDA 13, torch 2.14) |
+| `peek.online` | vLLM   | 0.19.1 |
+| `peek.offline` | SGLang / vLLM | 0.5.9 / 0.19.1 -- source-level patches; SGLang 0.5.9 only via tag `v0.1.0-sglang0.5.9` |
+
+The paper's evaluation ran on SGLang 0.5.9. That code is preserved at tag
+[`v0.1.0-sglang0.5.9`](https://github.com/xiexbing/peek/tree/v0.1.0-sglang0.5.9);
+check it out to reproduce the paper exactly or to use offline mode with SGLang.
+
+**SGLang 0.5.23 notes.** 0.5.23 replaced `RadixCache` with `UnifiedRadixCache`
+on a Rust tree core by default. PEEK's online hook pins the *Python* tree core
+(`SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python`, set automatically unless you
+override it), because only that core exposes the eviction-priority hook and the
+structural events PEEK needs. On top of it PEEK keeps a native mirror of the
+cache's tree shape (`CacheMirror`), so the pending-tree dual-walk runs as a
+single Rust call and is skipped entirely when neither tree changed; the
+Cluster-LPM order is also computed natively (`PendingTree.clpm_order`), with
+the Python implementation kept as the reference (`PEEK_ONLINE_CLPM_NATIVE=0`,
+`PEEK_ONLINE_CACHE_MIRROR=0` to fall back).
+
 ## What PEEK does
 
 LLM serving engines optimize against the *current* state of their KV
@@ -66,8 +89,7 @@ For a full single-command bootstrap on a fresh box (Rust toolchain +
 conda env + engine + PEEK):
 
 ```bash
-bash scripts/install_peek_sglang.sh                              # peek + sglang 0.5.9
-APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_sglang.sh      # also apply offline source-level patches
+bash scripts/install_peek_sglang.sh                              # peek + sglang 0.5.23 (CUDA 13 driver)
 bash scripts/install_peek_vllm.sh                                # peek + vllm 0.19.1
 APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh        # also apply offline source-level patches
 ```
@@ -175,7 +197,8 @@ PEEK_ONLINE_EVICTION_MODE=cluster
 ## Offline mode -- batched / scheduler-side
 
 `peek.offline` patches the engine's source files directly (under
-`sglang_patches/` and `vllm_patches/`), adding a `queue-aware` cache
+`sglang_patches/` and `vllm_patches/`; SGLang 0.5.9 only -- use tag
+`v0.1.0-sglang0.5.9`, other SGLang versions are left untouched), adding a `queue-aware` cache
 eviction policy that activates the offline scheduler. The patches are
 applied automatically the first time `peek.offline` is imported.
 
@@ -211,7 +234,8 @@ values. Explicit env vars still override the preset.
 ## Reproducing the paper
 
 The paper evaluates PEEK on five workloads (W1-W5) on SGLang 0.5.9 and
-vLLM 0.19.1. All datasets and models are publicly available; below is
+vLLM 0.19.1; use tag `v0.1.0-sglang0.5.9` for the exact code and install
+scripts of that setup. All datasets and models are publicly available; below is
 the per-workload mapping and the commands to launch each.
 
 ### Workloads
@@ -313,16 +337,20 @@ peek/
 ├── src/                                Shared Rust core (used by online)
 │   ├── lib.rs                          PyO3 module entry
 │   ├── tree.rs                         Arena-backed radix tree
-│   └── pending.rs                      Pending-tree manager
+│   ├── pending.rs                      Pending-tree manager + dual-walks
+│   ├── mirror.rs                       CacheMirror: native copy of sglang's tree shape
+│   └── clpm.rs                         Native Cluster-LPM ordering
 ├── python/peek/
 │   ├── __init__.py                     Top-level package; re-exports PendingTree
 │   ├── _core.pyi                       Stubs for the Rust extension
 │   ├── online/
-│   │   ├── lpm_integration.py          cLPM Python sort + lane logic
+│   │   ├── lpm_integration.py          cLPM sort (native + Python reference) + lane logic
+│   │   ├── cache_mirror.py             Keeps CacheMirror in step with sglang's Python tree core
+│   │   ├── cache_match.py              Python cache matchers for the dual-walk fallback
 │   │   ├── eviction.py                 Queue-aware eviction strategy
 │   │   ├── policy.py
 │   │   └── engines/
-│   │       ├── sglang/patch_hook.py    Monkey-patches for sglang ≥ 0.5.9
+│   │       ├── sglang/patch_hook.py    Monkey-patches for sglang 0.5.23
 │   │       └── vllm/patch_hook.py      Monkey-patches for vllm v1 (0.19.1)
 │   └── offline/
 │       ├── install.py                  Patch installer
@@ -368,9 +396,8 @@ pytest tests/
 
 | component | version |
 | --------- | ------- |
-| sglang    | 0.5.9   |
-| vllm      | 0.19.1  |
-| torch     | 2.9.1   |
+| sglang    | 0.5.23 (online; torch 2.14.1, CUDA 13) -- 0.5.9 at tag `v0.1.0-sglang0.5.9` |
+| vllm      | 0.19.1 (torch 2.9.1) |
 | Python    | 3.12    |
 | Rust      | stable  |
 
