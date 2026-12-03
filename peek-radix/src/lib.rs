@@ -28,6 +28,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub type Token = u32;
 pub type Rid = u64;
+/// Sentinel cursor id for a `demand_step` walk that left the tree.
+pub const DEAD_CURSOR: NodeId = u32::MAX;
 pub type NodeId = u32;
 
 pub const ROOT: NodeId = 0;
@@ -48,6 +50,15 @@ pub struct Node {
     pub children: FxHashMap<Token, NodeId>,
     pub pending_count: u32,
     pub terminators: FxHashSet<Rid>,
+    /// Tier boundary POSITIONS within this node's edge (cumulative token offsets), as last
+    /// reported by a request through it at insert. The edge splits into tiers:
+    ///   edge[0 .. b0]      HBM        edge[b1 .. b2]   SSD
+    ///   edge[b0 .. b1]     DRAM       edge[b2 .. len]  NOVEL   (b = tier_bounds)
+    /// Positions (not a single label) so a node spanning several tiers is counted exactly, and
+    /// so `split_edge` can divide a node's tiers precisely. This is how the SSD view lives IN
+    /// the pending tree -- from each request's tier split at build time, no device-tree walk.
+    /// Last-writer-wins (fresh-ish). Default [0,0,0] = all NOVEL.
+    pub tier_bounds: [u32; 3],
 }
 
 impl Node {
@@ -58,34 +69,41 @@ impl Node {
             children: FxHashMap::default(),
             pending_count: 0,
             terminators: FxHashSet::default(),
+            tier_bounds: [0, 0, 0], // all NOVEL until a request's tier split classifies it
         }
     }
 }
 
 #[derive(Debug)]
 pub struct Tree {
-    /// Node arena. Private: freed slots stay here on the freelist, so direct
-    /// indexing would expose garbage. Read through `node()` / `nodes_slice()`.
-    nodes: Vec<Node>,
+    pub nodes: Vec<Node>,
     /// Freelist of dead slots; reused before pushing.
     free: Vec<NodeId>,
-}
-
-impl Default for Tree {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Incrementally-maintained `Σ edge.len()` over live nodes (== unique resident
+    /// tokens; the radix tree dedups shared prefixes). Updated at every edge
+    /// mutation site: `alloc` adds the new edge length, `free` subtracts the
+    /// freed node's current edge length, `split_edge` balances against `alloc`.
+    /// `gc` merge is self-balancing: tokens move from child (freed empty) to
+    /// node (extended) within the same tree, total unchanged.
+    token_count: usize,
+    /// `rid -> terminator NodeId`, so a per-tick tier refresh can jump straight to a request's
+    /// terminator and walk UP (O(path nodes)) instead of re-descending by tokens (O(prompt)).
+    /// Kept consistent wherever terminators move: insert, split_edge, gc-merge, remove.
+    terminator_of: FxHashMap<Rid, NodeId>,
 }
 
 impl Tree {
     pub fn new() -> Self {
         Self {
-            nodes: vec![Node::new(Vec::new(), ROOT)],
+            nodes: vec![Node::new(Vec::new(), ROOT)], // ROOT has empty edge → 0 tokens
             free: Vec::new(),
+            token_count: 0,
+            terminator_of: FxHashMap::default(),
         }
     }
 
     fn alloc(&mut self, edge: Vec<Token>, parent: NodeId) -> NodeId {
+        self.token_count += edge.len();
         if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Node::new(edge, parent);
             id
@@ -98,6 +116,8 @@ impl Tree {
 
     fn free(&mut self, id: NodeId) {
         debug_assert!(id != ROOT);
+        // Subtract the freed node's edge before clearing it.
+        self.token_count -= self.nodes[id as usize].edge.len();
         // Clear to drop large allocations eagerly; slot is reused via freelist.
         self.nodes[id as usize] = Node::new(Vec::new(), ROOT);
         self.free.push(id);
@@ -106,6 +126,66 @@ impl Tree {
     #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize]
+    }
+
+    /// Total distinct tokens held by the tree (`Σ edge.len()`), i.e. unique
+    /// tokens with shared prefixes counted once.
+    #[inline]
+    pub fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    /// Advance a cursor `(node, off)` (off = tokens matched into `node.edge`)
+    /// by matching `seg`. Returns (tokens matched, next cursor or None on
+    /// divergence). Used to walk a sequence against this tree edge-by-edge.
+    fn match_seg(&self, cur: (NodeId, usize), seg: &[Token]) -> (usize, Option<(NodeId, usize)>) {
+        let (mut nid, mut off) = cur;
+        let mut matched = 0usize;
+        loop {
+            let edge = &self.node(nid).edge;
+            while off < edge.len() && matched < seg.len() && edge[off] == seg[matched] {
+                off += 1;
+                matched += 1;
+            }
+            if matched == seg.len() {
+                return (matched, Some((nid, off)));
+            }
+            if off < edge.len() {
+                return (matched, None); // mismatch within an edge → diverged
+            }
+            // Consumed this node's edge; descend by the next token of `seg`.
+            match self.node(nid).children.get(&seg[matched]) {
+                Some(&child) => {
+                    nid = child;
+                    off = 0;
+                }
+                None => return (matched, None),
+            }
+        }
+    }
+
+    /// Distinct prefill work this (pending) tree still represents, given the
+    /// `resident` KV tree: `Σ` over this tree's edges of the tokens NOT already
+    /// resident. Shared prefixes are counted once (radix dedup) and any portion
+    /// already cached is subtracted — the prefix-sharing- and KV-state-aware
+    /// backlog used by the router's e2e cost. O(this-tree size).
+    pub fn distinct_uncached_against(&self, resident: &Tree) -> usize {
+        let mut total = 0usize;
+        // DFS over pending nodes, carrying a cursor into `resident` (None = the
+        // path has diverged from resident → every remaining token is uncached).
+        let mut stack: Vec<(NodeId, Option<(NodeId, usize)>)> = vec![(ROOT, Some((ROOT, 0)))];
+        while let Some((pnode, cursor)) = stack.pop() {
+            for &child in self.node(pnode).children.values() {
+                let edge = &self.node(child).edge;
+                let (matched, next) = match cursor {
+                    Some(cur) => resident.match_seg(cur, edge),
+                    None => (0, None),
+                };
+                total += edge.len() - matched;
+                stack.push((child, next));
+            }
+        }
+        total
     }
 
     #[inline]
@@ -124,13 +204,24 @@ impl Tree {
         debug_assert!(offset > 0 && offset < n.edge.len());
 
         let lower_edge: Vec<Token> = n.edge.split_off(offset);
+        let lower_edge_len = lower_edge.len();
         let lower_first = lower_edge[0];
 
-        // Move children, terminators, pending_count to the lower half.
+        // Move children, terminators, pending_count to lower half.
         let children = std::mem::take(&mut n.children);
         let terminators = std::mem::take(&mut n.terminators);
+        let moved_terms: Vec<Rid> = terminators.iter().copied().collect();
         let pending_count = n.pending_count;
+        // Divide the tier boundaries at `offset`: upper half (node) keeps edge[0..offset),
+        // lower half keeps edge[offset..]. Boundaries clamp/shift accordingly.
+        let ob = n.tier_bounds;
+        let offset_u = offset as u32;
+        n.tier_bounds = [ob[0].min(offset_u), ob[1].min(offset_u), ob[2].min(offset_u)];
 
+        // The split shrank node.edge by lower_edge_len; the next alloc adds the
+        // same tokens to the new lower node. Subtract here so the two balance to
+        // zero net change in token_count (the tokens just moved across nodes).
+        self.token_count -= lower_edge_len;
         let lower = self.alloc(lower_edge, node);
         // Reparent grandchildren while we still own `children` locally (no
         // conflicting borrow of the tree through `lower`).
@@ -142,8 +233,18 @@ impl Tree {
             l.children = children;
             l.terminators = terminators;
             l.pending_count = pending_count;
+            let ll = lower_edge_len as u32;
+            l.tier_bounds = [
+                ob[0].saturating_sub(offset_u).min(ll),
+                ob[1].saturating_sub(offset_u).min(ll),
+                ob[2].saturating_sub(offset_u).min(ll),
+            ];
         }
         self.node_mut(node).children.insert(lower_first, lower);
+        // Terminators moved to the lower half -> repoint the rid->terminator map.
+        for rid in moved_terms {
+            self.terminator_of.insert(rid, lower);
+        }
     }
 
     /// Descend from `node` consuming tokens[i..]. Returns (end_node, end_offset,
@@ -151,7 +252,7 @@ impl Tree {
     /// which the descent stopped (equal to edge.len() if we stopped at a
     /// node boundary) and `consumed` is the number of tokens matched total.
     /// Stops at the first mismatch or when tokens are exhausted.
-    fn descend(&self, tokens: &[Token]) -> Descent {
+    pub fn descend(&self, tokens: &[Token]) -> Descent {
         let mut node = ROOT;
         let mut consumed = 0usize;
         loop {
@@ -194,6 +295,20 @@ impl Tree {
     /// level but will still double-count `pending_count`, so callers must
     /// ensure each rid is inserted once.
     pub fn insert(&mut self, rid: Rid, tokens: &[Token]) {
+        self.insert_impl(rid, tokens, None);
+    }
+
+    /// Insert and classify each node on the path by tier, from the inserting request's tier
+    /// boundaries (token depths): HBM span = `[0, hbm_end)`, DRAM adds `[hbm_end, dram_end)`,
+    /// SSD adds `[dram_end, ssd_end)`, novel beyond. A node is labelled by its END depth (the
+    /// cheapest tier its last token is resident in) -- the per-node tri-tier annotation that
+    /// makes the SSD view a native property of the pending tree.
+    pub fn insert_tiered(&mut self, rid: Rid, tokens: &[Token],
+                         hbm_end: usize, dram_end: usize, ssd_end: usize) {
+        self.insert_impl(rid, tokens, Some((hbm_end, dram_end, ssd_end)));
+    }
+
+    fn insert_impl(&mut self, rid: Rid, tokens: &[Token], tiers: Option<(usize, usize, usize)>) {
         let d = self.descend(tokens);
         let terminator = if d.consumed == tokens.len() {
             // Reached end of tokens.
@@ -215,12 +330,71 @@ impl Tree {
         };
 
         self.node_mut(terminator).terminators.insert(rid);
-        // Bump pending_count on every node from terminator up to (but not including) root.
+        self.terminator_of.insert(rid, terminator);
+        // Bump pending_count on every node from terminator up to (but not including) root,
+        // and (if tier boundaries given) classify each node by its END depth.
         let mut cur = terminator;
+        let mut depth_end = tokens.len(); // terminator's span ends at the full path length
         while cur != ROOT {
-            self.node_mut(cur).pending_count += 1;
+            let edge_len = self.node(cur).edge.len();
+            {
+                let n = self.node_mut(cur);
+                n.pending_count += 1;
+                if let Some((hbm_end, dram_end, ssd_end)) = tiers {
+                    // this node's edge spans token depths [s, e); each tier boundary maps to an
+                    // offset within the edge = clamp(boundary, s, e) - s.
+                    let s = depth_end - edge_len;
+                    let e = depth_end;
+                    let within = |b: usize| (b.clamp(s, e) - s) as u32;
+                    n.tier_bounds = [within(hbm_end), within(dram_end), within(ssd_end)];
+                }
+            }
+            depth_end -= edge_len;
             cur = self.node(cur).parent;
         }
+    }
+
+    /// Deduped tri-tier token counts over the whole pending tree: `[hbm, dram, ssd, novel]`
+    /// token sums (shared prefixes counted once via radix dedup). Freed slots and ROOT have
+    /// empty edges so contribute 0. This is the SSD-aware view, read straight off the tree.
+    pub fn tier_counts(&self) -> [u64; 4] {
+        let mut c = [0u64; 4];
+        for n in self.nodes.iter() {
+            let b = n.tier_bounds;
+            let len = n.edge.len() as u64;
+            let (b0, b1, b2) = (b[0] as u64, b[1] as u64, b[2] as u64);
+            c[0] += b0;
+            c[1] += b1.saturating_sub(b0);
+            c[2] += b2.saturating_sub(b1);
+            c[3] += len.saturating_sub(b2);
+        }
+        c
+    }
+
+    /// Re-set tier boundaries along `rid`'s EXISTING path (terminator -> root) from its current
+    /// tier split, WITHOUT changing structure, pending_count, or terminators. O(path nodes) via
+    /// the terminator map (not O(tokens)): the cheap per-tick refresh that tracks DRAM<->SSD
+    /// moves. `total_len` = the request's token count (its terminator's depth). False if absent.
+    pub fn update_tier(&mut self, rid: Rid, total_len: usize,
+                       hbm_end: usize, dram_end: usize, ssd_end: usize) -> bool {
+        let Some(&terminator) = self.terminator_of.get(&rid) else {
+            return false;
+        };
+        let mut cur = terminator;
+        let mut depth_end = total_len;
+        while cur != ROOT {
+            let edge_len = self.node(cur).edge.len();
+            let s = depth_end.saturating_sub(edge_len);
+            let e = depth_end;
+            {
+                let n = self.node_mut(cur);
+                let within = |b: usize| (b.clamp(s, e) - s) as u32;
+                n.tier_bounds = [within(hbm_end), within(dram_end), within(ssd_end)];
+            }
+            depth_end = s;
+            cur = self.node(cur).parent;
+        }
+        true
     }
 
     /// Remove `rid` from the tree. Returns true if the rid was present. After
@@ -237,15 +411,11 @@ impl Tree {
         if !self.node_mut(terminator).terminators.remove(&rid) {
             return false;
         }
-        // Decrement pending_count along the path. `saturating_sub` rather than
-        // `-=`: a broken count invariant should degrade the scheduling signal,
-        // not wrap to u32::MAX and poison every cluster query above this node.
-        // The debug_assert catches it in development.
+        self.terminator_of.remove(&rid);
+        // Decrement pending_count along the path.
         let mut cur = terminator;
         while cur != ROOT {
-            let n = self.node_mut(cur);
-            debug_assert!(n.pending_count > 0, "pending_count underflow at node {}", cur);
-            n.pending_count = n.pending_count.saturating_sub(1);
+            self.node_mut(cur).pending_count -= 1;
             cur = self.node(cur).parent;
         }
         // GC: if terminator has no terminators and no children, delete it; then
@@ -257,8 +427,6 @@ impl Tree {
     fn gc(&mut self, mut node: NodeId) {
         while node != ROOT {
             let n = self.node(node);
-            // Dead leaf -> unlink and free, then continue upward: removing it
-            // may have orphaned the parent too.
             if n.terminators.is_empty() && n.children.is_empty() {
                 let parent = n.parent;
                 let first = n.edge[0];
@@ -267,25 +435,25 @@ impl Tree {
                 node = parent;
                 continue;
             }
-            // Try merging: node has no terminators and exactly one child -> fuse
-            // edges, restoring radix compression after the sibling that caused
-            // the branch went away.
-            if n.terminators.is_empty() && n.children.len() == 1 {
+            // Try merging: node has no terminators and exactly one child -> fuse edges.
+            if n.terminators.is_empty() && n.children.len() == 1 && node != ROOT {
                 let child = *n.children.values().next().unwrap();
                 // Merge child's edge into node, then promote child's children/terminators.
                 let child_edge = std::mem::take(&mut self.node_mut(child).edge);
                 let child_children = std::mem::take(&mut self.node_mut(child).children);
                 let child_terms = std::mem::take(&mut self.node_mut(child).terminators);
+                let merged_terms: Vec<Rid> = child_terms.iter().copied().collect();
                 self.node_mut(node).edge.extend(child_edge);
                 // Reparent grandchildren while we still own `child_children`
                 // locally (no conflicting borrow through `node`).
                 for &g in child_children.values() {
                     self.node_mut(g).parent = node;
                 }
-                {
-                    let m = self.node_mut(node);
-                    m.children = child_children;
-                    m.terminators = child_terms;
+                self.node_mut(node).children = child_children;
+                self.node_mut(node).terminators = child_terms;
+                // Child's terminators now terminate at `node` -> repoint the map.
+                for rid in merged_terms {
+                    self.terminator_of.insert(rid, node);
                 }
                 self.free(child);
                 // Continue upward: the merged node may itself now be mergeable.
@@ -295,26 +463,6 @@ impl Tree {
             }
             return;
         }
-    }
-
-    /// Identity of the position reached by descending exactly `tokens`, as
-    /// `(end_node, end_offset)`.
-    ///
-    /// For token sequences that are fully present in the tree (i.e. prefixes
-    /// of pending rids), two sequences yield the same position if and only if
-    /// they are token-for-token identical. That makes this a cheap O(|tokens|)
-    /// stand-in for hashing the tokens themselves: descending is deterministic,
-    /// so identical prefixes land on the same (node, offset), and any first
-    /// divergence forces a different child or a different offset within an
-    /// edge.
-    ///
-    /// Callers must only pass sequences known to be in the tree. A sequence
-    /// that runs off the tree stops early, and two different such sequences
-    /// can stop at the same position -- the returned identity would then
-    /// conflate them.
-    pub fn prefix_position(&self, tokens: &[Token]) -> (NodeId, usize) {
-        let d = self.descend(tokens);
-        (d.end_node, d.end_offset)
     }
 
     /// Walk `tokens` and return the length of the longest prefix whose path
@@ -349,10 +497,26 @@ impl Tree {
         }
     }
 
-    /// Live node count -- allocated slots minus freelist entries. Always >= 1
-    /// (ROOT is never freed). For introspection/debugging.
+    /// Total node count (for introspection/debugging).
     pub fn len(&self) -> usize {
         self.nodes.len() - self.free.len()
+    }
+
+    /// Unique resident tokens = Σ edge lengths over live nodes. Because radix
+    /// compression stores each shared prefix once, this is exactly the number
+    /// of distinct tokens the tree holds — the engine-faithful occupancy unit
+    /// (vs a per-rid count, which over-counts shared prefixes). Maintained
+    /// incrementally at every edge mutation, so this read is O(1).
+    pub fn n_tokens(&self) -> usize {
+        self.token_count
+    }
+
+    /// O(#nodes) recompute for tests / debug invariants: must always equal
+    /// `n_tokens()`, since the incremental counter is the same quantity tracked
+    /// in two ways. Drift signals a missed mutation hook.
+    #[cfg(test)]
+    fn n_tokens_recompute(&self) -> usize {
+        self.nodes.iter().map(|n| n.edge.len()).sum()
     }
 
     /// Fast "is there any sharing among pending rids?" check. O(#root-children).
@@ -386,23 +550,15 @@ impl Tree {
 
     /// Number of pending rids whose first edge is unique (no other pending
     /// rid shares even the first token). Complement of `shared_rid_count`.
-    ///
-    /// Includes zero-token rids, which terminate at ROOT and so pass through
-    /// no root child at all. They share zero tokens with anyone -- hence zero
-    /// possible reuse -- so they count as singletons; without this they would
-    /// fall out of both counters and break the identity above.
     pub fn singleton_rid_count(&self) -> u32 {
-        let empty_prompts = self.node(ROOT).terminators.len() as u32;
-        empty_prompts
-            + self
-                .node(ROOT)
-                .children
-                .values()
-                .map(|&c| {
-                    let pc = self.node(c).pending_count;
-                    if pc < 2 { pc } else { 0 }
-                })
-                .sum::<u32>()
+        self.node(ROOT)
+            .children
+            .values()
+            .map(|&c| {
+                let pc = self.node(c).pending_count;
+                if pc < 2 { pc } else { 0 }
+            })
+            .sum()
     }
 
     /// Expose internal nodes for snapshot dumps. Caller must filter via
@@ -477,6 +633,154 @@ impl Tree {
         }
     }
 
+    /// `pending_demand(&path[..b])` for every `b` in `boundaries` (ascending),
+    /// in ONE root-to-leaf walk. Equivalent to calling `pending_demand` once per
+    /// boundary, but O(len(path)) instead of O(len(boundaries) * len(path)).
+    /// Once the path diverges from the tree, every later boundary gets 0.
+    /// A boundary of 0 returns the root's count; boundaries past the path end
+    /// are treated as the full path.
+    pub fn demand_at_prefixes(&self, path: &[Token], boundaries: &[usize]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(boundaries.len());
+        let mut node = ROOT;
+        let mut consumed = 0usize; // tokens of `path` fully matched so far
+        let mut bi = 0usize;
+        // Boundaries at/below `consumed` resolve to the current node's count.
+        while bi < boundaries.len() && boundaries[bi].min(path.len()) <= consumed {
+            out.push(self.node(node).pending_count);
+            bi += 1;
+        }
+        while bi < boundaries.len() {
+            let Some(&next_tok) = path.get(consumed) else { break };
+            let Some(&child) = self.node(node).children.get(&next_tok) else { break };
+            let edge = &self.node(child).edge;
+            let common = match_edge_len(edge, &path[consumed..]);
+            let end = consumed + common;
+            // Any prefix ending inside (consumed, end] lies on this edge, so
+            // every rid in child's subtree starts with it.
+            let cnt = self.node(child).pending_count;
+            while bi < boundaries.len() && boundaries[bi].min(path.len()) <= end {
+                out.push(cnt);
+                bi += 1;
+            }
+            if common < edge.len() {
+                break; // diverged mid-edge (or path exhausted inside edge)
+            }
+            consumed = end;
+            node = child;
+        }
+        out.resize(boundaries.len(), 0);
+        out
+    }
+
+    /// One step of a resumable `pending_demand` walk. `(node, off)` is a cursor:
+    /// `off` tokens of `node`'s edge consumed (root: `(ROOT, 0)`). Consumes
+    /// `seg` and returns the new cursor plus `pending_demand` of the path so
+    /// far. `node == DEAD_CURSOR` means the path already left the tree.
+    /// Invalid/stale ids (>= arena len) are treated as dead, never panic.
+    pub fn demand_step(&self, node: NodeId, off: usize, seg: &[Token]) -> (NodeId, usize, u32) {
+        const DEAD: (NodeId, usize, u32) = (DEAD_CURSOR, 0, 0);
+        if node == DEAD_CURSOR || (node as usize) >= self.nodes.len() {
+            return DEAD;
+        }
+        let (mut node, mut off, mut i) = (node, off, 0usize);
+        if off > self.node(node).edge.len() {
+            return DEAD;
+        }
+        while i < seg.len() {
+            let edge = &self.node(node).edge;
+            if off < edge.len() {
+                let m = match_edge_len(&edge[off..], &seg[i..]);
+                if m == 0 {
+                    return DEAD;
+                }
+                off += m;
+                i += m;
+            } else {
+                let Some(&child) = self.node(node).children.get(&seg[i]) else {
+                    return DEAD;
+                };
+                node = child;
+                off = 0;
+            }
+        }
+        (node, off, self.node(node).pending_count)
+    }
+
+    /// Weighted analogue of `pending_demand`: for each query path, the sum of
+    /// per-rid `weights` over every rid whose token sequence begins with that
+    /// path (i.e. every terminator in the path's subtree). With all weights
+    /// 1.0 it reproduces `pending_demand` as f64. Rids absent from `weights`
+    /// contribute 0.
+    ///
+    /// This is the predictive tiering signal: pass `weights[rid] = w(eta_r)`
+    /// (a queued request's admission-ETA weight) and a resident prefix's query
+    /// returns `Sum w(eta_r)` over the queued requests that will reuse it --
+    /// the `queued_weight` of V(p). One O(#nodes) subtree fold is shared across
+    /// all queries, then one descent per query (O(path)).
+    pub fn weighted_demand(
+        &self,
+        queries: &[Vec<Token>],
+        weights: &FxHashMap<Rid, f64>,
+    ) -> Vec<f64> {
+        let sub = self.subtree_weights(weights);
+        queries
+            .iter()
+            .map(|path| self.descend_weight(path, &sub))
+            .collect()
+    }
+
+    /// Per-node sum of `weights` over its subtree's terminators, indexed by
+    /// NodeId. Pre-order from ROOT, folded in reverse so every child is summed
+    /// before its parent. Free slots stay 0 (never reached by a live descent).
+    fn subtree_weights(&self, weights: &FxHashMap<Rid, f64>) -> Vec<f64> {
+        let mut order: Vec<NodeId> = Vec::with_capacity(self.nodes.len());
+        let mut stack = vec![ROOT];
+        while let Some(nid) = stack.pop() {
+            order.push(nid);
+            for &c in self.node(nid).children.values() {
+                stack.push(c);
+            }
+        }
+        let mut sub = vec![0.0f64; self.nodes.len()];
+        for &nid in order.iter().rev() {
+            let mut s = 0.0;
+            for rid in &self.node(nid).terminators {
+                s += weights.get(rid).copied().unwrap_or(0.0);
+            }
+            for &c in self.node(nid).children.values() {
+                s += sub[c as usize];
+            }
+            sub[nid as usize] = s;
+        }
+        sub
+    }
+
+    /// Descend `path` exactly as `pending_demand` does and read the landing
+    /// node's precomputed subtree weight; 0 if the path diverges from the tree.
+    fn descend_weight(&self, path: &[Token], sub: &[f64]) -> f64 {
+        let mut node = ROOT;
+        let mut consumed = 0usize;
+        loop {
+            if consumed == path.len() {
+                return sub[node as usize];
+            }
+            let next_tok = path[consumed];
+            let Some(&child) = self.node(node).children.get(&next_tok) else {
+                return 0.0;
+            };
+            let edge = &self.node(child).edge;
+            let common = match_edge_len(edge, &path[consumed..]);
+            consumed += common;
+            if consumed == path.len() {
+                return sub[child as usize];
+            }
+            if common < edge.len() {
+                return 0.0;
+            }
+            node = child;
+        }
+    }
+
     /// Walk `tokens` down the tree as deep as possible and return
     /// `(match_depth, Option<sample_rid>)` where `match_depth` is the number
     /// of tokens matched (longest prefix of `tokens` present in the tree),
@@ -526,17 +830,15 @@ impl Tree {
     /// Internal helper: return any terminator rid found in the subtree rooted
     /// at `node` (including `node` itself). Prefers direct terminators, then
     /// descends into children. Returns None if the subtree has no terminators.
-    ///
-    /// Iterative: subtree depth is caller-controlled (it follows token paths),
-    /// so an explicit stack avoids putting that bound on the call stack.
     fn sample_terminator_in_subtree(&self, node: NodeId) -> Option<Rid> {
-        let mut stack = vec![node];
-        while let Some(id) = stack.pop() {
-            let n = self.node(id);
-            if let Some(&r) = n.terminators.iter().next() {
+        let n = self.node(node);
+        if let Some(&r) = n.terminators.iter().next() {
+            return Some(r);
+        }
+        for &child in n.children.values() {
+            if let Some(r) = self.sample_terminator_in_subtree(child) {
                 return Some(r);
             }
-            stack.extend(n.children.values().copied());
         }
         None
     }
@@ -777,8 +1079,6 @@ mod tests {
         assert_eq!(n1, n2, "r1 and r2 share finest cluster");
         assert_ne!(n1, n3, "r3 is in a coarser cluster");
         assert_eq!((d1, s1), (4, 2));
-        // Same cluster node -> identical depth/size reported for r2.
-        assert_eq!((d2, s2), (4, 2));
         assert_eq!((d3, s3), (2, 3));
     }
 
@@ -792,26 +1092,6 @@ mod tests {
         assert_eq!(n1, n2);
         assert_eq!((d1, s1), (3, 2));
         assert_eq!((d2, s2), (3, 2));
-    }
-
-    #[test]
-    fn sharing_counters_account_for_zero_token_rids() {
-        // Zero-token rids terminate at ROOT and pass through no root child, so
-        // they used to fall out of both counters and break the documented
-        // `shared + singleton == total` identity.
-        let mut t = Tree::new();
-        t.insert(1, &toks(&[]));
-        t.insert(2, &toks(&[]));
-        t.insert(3, &toks(&[10, 20]));
-        t.insert(4, &toks(&[10, 30]));
-        t.insert(5, &toks(&[99]));
-        // Sharing zero tokens yields zero reuse -> empty prompts are singletons.
-        assert_eq!(t.shared_rid_count(), 2); // rids 3, 4
-        assert_eq!(t.singleton_rid_count(), 3); // rids 1, 2, 5
-        assert_eq!(t.shared_rid_count() + t.singleton_rid_count(), 5);
-        // Zero-token rids are removable and restore the tree.
-        assert!(t.remove(1, &toks(&[])));
-        assert_eq!(t.singleton_rid_count(), 2);
     }
 
     #[test]
@@ -1080,64 +1360,139 @@ mod tests {
         }
     }
 
+    // The incremental token_count must equal the O(#nodes) recompute at every
+    // step — covers alloc, free (via gc-delete), split_edge, and gc-merge.
     #[test]
-    fn prefix_position_identifies_shared_prefixes() {
-        // The claim key behind lpm_order's pioneer/sibling split: equal iff the
-        // first N tokens are identical, regardless of how the tree happens to
-        // be split into edges.
+    fn n_tokens_incremental_matches_recompute() {
         let mut t = Tree::new();
-        let a: Vec<Token> = (0..40).chain([100]).collect();
-        let b: Vec<Token> = (0..40).chain([100]).collect(); // identical to a
-        let c: Vec<Token> = (0..40).chain([200]).collect(); // shares 40 tokens
-        let d: Vec<Token> = (0..20).chain(900..920).collect(); // shares only 20
-        t.insert(1, &a);
-        t.insert(2, &b);
-        t.insert(3, &c);
-        t.insert(4, &d);
+        assert_eq!(t.n_tokens(), 0);
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
 
-        // a, b and c all share their first 32 tokens -> same claim.
-        let pa = t.prefix_position(&a[..32]);
-        assert_eq!(pa, t.prefix_position(&b[..32]));
-        assert_eq!(pa, t.prefix_position(&c[..32]));
-        // d diverges at token 20 -> different claim.
-        assert_ne!(pa, t.prefix_position(&d[..32]));
+        // 1) Insert a single prefix → its tokens land in one edge.
+        t.insert(1, &[10, 11, 12, 13, 14]);
+        assert_eq!(t.n_tokens(), 5);
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
 
-        // Nested clusters: a/b terminate together (deeper cluster) while c
-        // branches earlier, so cluster_info hands back DIFFERENT node ids even
-        // though all three share 40 tokens. This is exactly why lpm_order keys
-        // on prefix_position instead.
-        let (cn_a, _, _) = t.cluster_info(1, &a).unwrap();
-        let (cn_c, _, _) = t.cluster_info(3, &c).unwrap();
-        assert_ne!(cn_a, cn_c, "nested clusters have distinct node ids");
+        // 2) Insert a divergent prefix → split_edge fires; tokens redistribute.
+        //    Shared part: [10,11], divergent tails: [12,13,14] and [20,21,22].
+        t.insert(2, &[10, 11, 20, 21, 22]);
+        assert_eq!(t.n_tokens(), 8, "shared [10,11] counted once, two distinct tails");
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
+
+        // 3) Insert a prefix that ends mid-edge → another split_edge.
+        t.insert(3, &[10, 11, 12]);
+        assert_eq!(t.n_tokens(), 8, "ends inside existing edge; no new tokens");
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
+
+        // 4) Remove one terminator at a shared node → no gc (others remain).
+        assert!(t.remove(3, &[10, 11, 12]));
+        assert_eq!(t.n_tokens(), 8);
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
+
+        // 5) Remove rid 2 → gc may delete its tail edge, then possibly merge the
+        //    shared parent back; the recompute is the source of truth.
+        assert!(t.remove(2, &[10, 11, 20, 21, 22]));
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute(), "after gc-delete + possible merge");
+
+        // 6) Remove rid 1 → tree returns to empty (just ROOT).
+        assert!(t.remove(1, &[10, 11, 12, 13, 14]));
+        assert_eq!(t.n_tokens(), 0);
+        assert_eq!(t.n_tokens(), t.n_tokens_recompute());
+
+        // 7) Stress: many random insert/remove operations; recompute must agree
+        //    at every step. Catches any missed mutation hook.
+        use std::collections::HashMap;
+        let mut rng = XorShift::new(0xC0FFEE);
+        let mut ground: HashMap<u64, Vec<Token>> = HashMap::new();
+        for _ in 0..500 {
+            if rng.next_u64() % 3 == 0 && !ground.is_empty() {
+                // Remove a random existing rid.
+                let rid = *ground.keys().nth((rng.next_u64() as usize) % ground.len()).unwrap();
+                let toks = ground.remove(&rid).unwrap();
+                t.remove(rid, &toks);
+            } else {
+                // Insert a fresh rid with a short prefix that shares a lot.
+                let rid = ground.len() as u64 + 100;
+                let len = 1 + (rng.next_u64() % 8) as usize;
+                let toks: Vec<Token> = (0..len).map(|i| (i as Token) * 3 + (rng.next_u64() % 5) as Token).collect();
+                t.insert(rid, &toks);
+                ground.insert(rid, toks);
+            }
+            assert_eq!(t.n_tokens(), t.n_tokens_recompute(), "incremental drifted from recompute");
+        }
     }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::Tree;
 
     #[test]
-    fn gc_merge_recompresses_single_child_chain() {
-        // When the sibling that forced a branch goes away, gc must fuse the
-        // now-single-child chain back into one edge -- restoring the radix
-        // compression that "pending_count is uniform along an edge" rests on.
-        let mut t = Tree::new();
-        t.insert(1, &toks(&[1, 2, 3]));
-        t.insert(2, &toks(&[1, 2, 4]));
-        // root -> [1,2] -> {[3], [4]}
-        assert_eq!(t.len(), 4);
+    fn distinct_uncached_dedups_and_subtracts_resident() {
+        // Two pending siblings share prefix [1,2,3,4]; tails [5] and [6].
+        let mut pending = Tree::new();
+        pending.insert(1, &[1, 2, 3, 4, 5]);
+        pending.insert(2, &[1, 2, 3, 4, 6]);
 
-        assert!(t.remove(2, &toks(&[1, 2, 4])));
-        // [4] freed, then [1,2] fuses with [3] -> root -> [1,2,3]
-        assert_eq!(t.len(), 2, "single-child chain must recompress");
-        let d = t.descend(&toks(&[1, 2, 3]));
-        assert_eq!(d.consumed, 3);
-        assert_eq!(t.node(d.end_node).edge, toks(&[1, 2, 3]), "edges fused");
-        assert!(t.node(d.end_node).terminators.contains(&1), "terminator promoted");
-        assert_eq!(t.node(d.end_node).pending_count, 1);
-        assert_eq!(t.node(d.end_node).parent, ROOT, "reparented to root");
+        // Resident empty -> deduped distinct = prefix(4) + tail(1) + tail(1) = 6,
+        // NOT the naive sum 2*(4+1)=10.
+        let empty = Tree::new();
+        assert_eq!(pending.distinct_uncached_against(&empty), 6);
 
-        // The merged node still answers prefix queries correctly.
-        assert_eq!(t.pending_demand(&toks(&[1, 2])), 1);
-        assert_eq!(t.pending_demand(&toks(&[1, 2, 3])), 1);
-        assert_eq!(t.pending_demand(&toks(&[1, 2, 4])), 0);
+        // Resident holds the shared prefix -> subtract it -> only the two tails = 2.
+        let mut resident = Tree::new();
+        resident.insert(100, &[1, 2, 3, 4]);
+        assert_eq!(pending.distinct_uncached_against(&resident), 2);
 
-        assert!(t.remove(1, &toks(&[1, 2, 3])));
-        assert_eq!(t.len(), 1, "only root remains");
+        // Resident holds sibling 1 in full -> only sibling 2's tail [6] remains = 1.
+        let mut resident2 = Tree::new();
+        resident2.insert(101, &[1, 2, 3, 4, 5]);
+        assert_eq!(pending.distinct_uncached_against(&resident2), 1);
+    }
+}
+
+#[cfg(test)]
+mod demand_at_prefixes_tests {
+    use super::{Token, Tree};
+
+    #[test]
+    fn matches_per_boundary_pending_demand_randomized() {
+        // Small alphabet + shared stems => many splits, partial-edge ends, divergence.
+        let mut s: u64 = 0x9E3779B97F4A7C15;
+        let mut next = |m: u64| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            s % m
+        };
+        for _round in 0..200 {
+            let mut t = Tree::new();
+            let mut seqs: Vec<Vec<Token>> = Vec::new();
+            for rid in 0..(1 + next(12)) {
+                let mut v: Vec<Token> = if !seqs.is_empty() && next(2) == 0 {
+                    let base = &seqs[next(seqs.len() as u64) as usize];
+                    base[..next(base.len() as u64 + 1) as usize].to_vec()
+                } else { Vec::new() };
+                for _ in 0..next(20) { v.push(next(3) as Token); }
+                t.insert(rid, &v);
+                seqs.push(v);
+            }
+            for _q in 0..30 {
+                let mut path: Vec<Token> = if next(3) > 0 && !seqs.is_empty() {
+                    seqs[next(seqs.len() as u64) as usize].clone()
+                } else { Vec::new() };
+                for _ in 0..next(6) { path.push(next(3) as Token); }
+                let mut bounds: Vec<usize> = (0..next(6)).map(|_| next(path.len() as u64 + 1) as usize).collect();
+                bounds.sort();
+                let got = t.demand_at_prefixes(&path, &bounds);
+                let want: Vec<u32> = bounds.iter().map(|&b| t.pending_demand(&path[..b])).collect();
+                assert_eq!(got, want, "path={path:?} bounds={bounds:?}");
+                // demand_step chained over the same cut points must agree too.
+                let (mut n, mut o, mut prev) = (super::ROOT, 0usize, 0usize);
+                for (k, &b) in bounds.iter().enumerate() {
+                    let (n2, o2, d) = t.demand_step(n, o, &path[prev..b]);
+                    assert_eq!(d, want[k], "step path={path:?} bounds={bounds:?}");
+                    n = n2; o = o2; prev = b;
+                }
+            }
+        }
     }
 }

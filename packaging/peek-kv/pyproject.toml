@@ -1,0 +1,35 @@
+# peek-kv: PEEK's native core (pending radix tree + KV cache mirror) as its
+# own distribution, built from this repo's Rust crate. Build from this folder:
+#   maturin build --release
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "peek-kv"
+version = "0.1.0"
+description = "PEEK's native core: an incremental radix tree of the waiting queue, walked against a mirror of the KV cache"
+requires-python = ">=3.9"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = { text = "Apache-2.0" }
+authors = [
+  { name = "Bing Xie" },
+  { name = "Zhipeng Wang" },
+  { name = "Masahiro Tanaka" },
+  { name = "Zhen Zheng" },
+]
+keywords = ["llm", "serving", "kv-cache", "radix-tree", "scheduling", "sglang"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Homepage = "https://github.com/xiexbing/peek"
+
+[tool.maturin]
+manifest-path = "../../Cargo.toml"
+module-name = "peek_kv._core"
+python-source = "python"
+features = ["pyo3/extension-module"]
