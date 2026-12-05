@@ -25,6 +25,9 @@ use std::collections::HashMap;
 
 use crate::tree::{NodeId, Rid, Token, Tree, ROOT};
 
+mod clpm;
+mod radix_cursor;
+
 pub struct PendingTree {
     tree: Tree,
     /// rid -> token path. Kept so remove(rid) doesn't need tokens from the caller.
@@ -282,6 +285,22 @@ impl PyPendingTree {
         out
     }
 
+    /// Order prepared cLPM requests and return the updated fairness-lane share.
+    #[pyo3(signature = (rows, a_share, group_major, previous_b_share, slo_budget_s))]
+    fn clpm_order(
+        &self,
+        rows: Vec<clpm::InputRow>,
+        a_share: f64,
+        group_major: bool,
+        previous_b_share: Option<f64>,
+        slo_budget_s: f64,
+    ) -> PyResult<(Vec<usize>, Option<f64>)> {
+        if !a_share.is_finite() || previous_b_share.is_some_and(|share| !share.is_finite()) {
+            return Err(PyValueError::new_err("non-finite cLPM lane share"));
+        }
+        Ok(self.inner.clpm_order(rows, a_share, group_major, previous_b_share, slo_budget_s))
+    }
+
     /// LPM schedule order for the given waiting requests, using this pending
     /// tree for the in-batch pioneer/sibling dedup -- replacing stock LPM's
     /// per-call auxiliary radix tree. `reqs` is `(rid, main_hit)` in arrival
@@ -387,6 +406,11 @@ impl PyPendingTree {
             out.push((id, node.parent, node.edge.clone(), terminators, node.pending_count));
         }
         out
+    }
+
+    /// Compute exact main-cache hits against an SGLang RadixCache root.
+    fn compute_main_hits_cursor(&self, cache_root: Bound<'_, PyAny>) -> PyResult<HashMap<Rid, usize>> {
+        self.inner.compute_main_hits_cursor(cache_root)
     }
 
     /// Compute main-cache match length for every pending rid in a single

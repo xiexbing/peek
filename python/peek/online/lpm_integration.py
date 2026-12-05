@@ -70,6 +70,7 @@ for cluster structure. It does not build any auxiliary tree of its own.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
 from peek import PendingTree
@@ -342,11 +343,6 @@ def peek_clpm_sort_inplace(
     """
     import time as _time
 
-    # One Rust call: per-rid score across the pending tree.
-    req_scores = tree.compute_req_scores()
-    # One Rust call: per-rid (cluster_node, depth, size) or None.
-    all_info = tree.all_cluster_info()
-
     def _mh(r: _ReqLike) -> int:
         if main_hits is not None:
             rid_int = rid_to_int.get(r.rid)
@@ -387,6 +383,41 @@ def peek_clpm_sort_inplace(
     now = _time.time() if need_now else 0.0
 
     n = len(waiting_queue)
+
+    previous_b_share = _dyn_lane_state.get(id(tree), 0.3) if dynamic_lane and n else None
+    if math.isfinite(big_lane_share) and (
+        previous_b_share is None or math.isfinite(previous_b_share)
+    ):
+        rows = []
+        for request in waiting_queue:
+            rid = request.rid
+            hit = _mh(request)
+            at = arrival_ts.get(rid, now) if arrival_ts else 0.0
+            effective_hit = hit
+            if arrival_ts and age_alpha > 0:
+                effective_hit += int(age_alpha * max(0.0, now - at))
+            known_arrival = arrival_ts.get(rid) if arrival_ts and dynamic_lane else None
+            singleton_age = now - known_arrival if known_arrival else 0.0
+            rows.append((
+                rid_to_int.get(rid), hit, effective_hit, int(at * 1e9),
+                singleton_age, section_of[rid],
+            ))
+        try:
+            order, next_b_share = tree.clpm_order(
+                rows, big_lane_share, group_major, previous_b_share, slo_budget_s,
+            )
+        except OverflowError:
+            # Python callers can supply integers wider than the Rust interface.
+            pass
+        else:
+            if next_b_share is not None:
+                _dyn_lane_state[id(tree)] = next_b_share
+            waiting_queue[:] = [waiting_queue[i] for i in order]
+            return deprioritized
+
+    # Keep the Python ordering for values the native path cannot represent.
+    req_scores = tree.compute_req_scores()
+    all_info = tree.all_cluster_info()
 
     # Dynamic lane-share controller: recompute big_lane_share per tick from
     # queue composition + singleton wait-time pressure, EMA-smoothed.

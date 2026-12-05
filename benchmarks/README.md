@@ -78,6 +78,40 @@ bash benchmarks/w1/run_w1_sglang.sh
 python benchmarks/w1/aggregate.py
 ```
 
+## CPU-only online scheduler microbenchmark
+
+To reproduce the Dual-Walk cursor and native cLPM overhead comparison without
+a serving engine, GPU, model, or dataset, build the release extension in your
+Python environment and run from the repository root:
+
+```bash
+python -m pip install maturin
+maturin develop --release
+python benchmarks/bench_online_cpu.py --reference-ref 3aca72b --json online_cpu.json
+```
+
+`--reference-ref` selects the trusted local pre-optimization Git revision
+(`3aca72b` for the original implementation); alternatively pass
+`--reference-file /path/to/original/lpm_integration.py`. The benchmark loads
+that exact Python adapter, rather than inducing an overflow or adding a failed
+native call to the reference cLPM timing. Both adapters use the unchanged
+pending-tree APIs from the installed native extension. Dual-Walk compares the
+original root-walking callback with the new cursor on a minimal synthetic
+compressed cache implementing SGLang's read-only node protocol.
+
+Defaults: queues of 8, 32, and 128 requests; shared prefixes of 128, 1024, and
+4096 tokens; four requests per group; alternating full/partial/cold cache
+groups. The benchmark uses group-major and dynamic lanes, compares hit maps,
+candidate order, deprioritized requests, and EMA state before timing, then
+reports median microseconds per call and speedup over seven alternating-order
+batches of 25 calls. cLPM includes the fresh queue copy, classification,
+metadata calculation, sorting, and queue write-back. Tree construction and
+parity checks are outside the measured intervals. Change the grid with
+`--queue-sizes`, `--prefix-lengths`, or `--group-size`; use `--batches` and
+`--iterations` for longer measurements. JSON output records individual batch
+times. These are isolated control-plane timings, not model-serving throughput
+or latency measurements.
+
 ## Common knobs (any driver)
 
 | Variable                | Default                                  | Purpose                                            |

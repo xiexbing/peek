@@ -637,10 +637,12 @@ def _install() -> None:
                         cur = child
                     return consumed
                 try:
-                    # min_pending_count=1 walks every edge exactly (LPM-faithful
-                    # -- every req's prefix length is computed as if queried
-                    # individually, no approximation).
-                    dualwalk_hits = peek_tree.compute_main_hits(_cache_match, 1)
+                    try:
+                        dualwalk_hits = peek_tree.compute_main_hits_cursor(cache_root)
+                    except (AttributeError, TypeError, OverflowError):
+                        # Alternate cache node implementations can still use
+                        # the original Python matcher and its .get() protocol.
+                        dualwalk_hits = peek_tree.compute_main_hits(_cache_match, 1)
                 except Exception as _e:
                     _log.warning("peek: dualwalk failed (%s); falling back to "
                                  "prefix_indices-based sort key", _e)
