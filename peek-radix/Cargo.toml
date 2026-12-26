@@ -1,0 +1,9 @@
+[package]
+name = "peek-radix"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust arena radix tree over token-ID sequences (shared by the peek engine core and peek-router). No pyo3."
+license = "Apache-2.0"
+
+[dependencies]
+rustc-hash = "2"
