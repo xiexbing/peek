@@ -14,8 +14,8 @@
 
 """End-to-end LPM scheduling-flow parity: sglang's tree vs peek's tree.
 
-Full flow under test (mirrors SchedulePolicy._compute_prefix_matches +
-_sort_by_longest_prefix in sglang/srt/managers/schedule_policy.py):
+Full flow under test (mirrors SchedulePlanner._compute_prefix_matches and
+LpmRanker.sort in sglang/srt/managers/schedule_policies/):
 
   for each req in waiting_queue:
       1. main-cache match -> r.prefix_indices   (simulated here: a random length)
@@ -28,7 +28,7 @@ _sort_by_longest_prefix in sglang/srt/managers/schedule_policy.py):
 The ONLY thing we swap is the in-batch waiting-queue tree: sglang's
 RadixCache.create_simulated() vs peek's PendingTree. Main-cache match is a
 common input (same values fed to both). The final `sort` call uses sglang's
-own `_sort_by_longest_prefix` so any disagreement is attributable to the
+own `LpmRanker.sort` so any disagreement is attributable to the
 in-batch tree alone.
 
 We assert the full post-sort rid order is identical under both trees.
@@ -48,19 +48,19 @@ from typing import Any, List
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import (
     IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD as CHECK_THRESHOLD,
     IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD as DEPRIORITIZE_THRESHOLD,
-    SchedulePolicy,
 )
+from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 
 from peek import PendingTree
 
 # ---------------------------------------------------------------------------
-# Minimal Req stand-in. SchedulePolicy._sort_by_longest_prefix only reads
-# `rid` and `prefix_indices` (via len()). We carry tokens + extra_key so the
+# Minimal Req stand-in. LpmRanker.sort only reads `rid`
+# and `num_matched_prefix_tokens` (here the length of `prefix_indices`). We carry tokens + extra_key so the
 # in-batch tree can key on them.
 # ---------------------------------------------------------------------------
 
@@ -71,6 +71,10 @@ class MockReq:
     output_ids: List[int] = field(default_factory=list)
     extra_key: Any = None
     prefix_indices: Any = None  # simulated main-cache match (any sized sequence)
+
+    @property
+    def num_matched_prefix_tokens(self) -> int:
+        return len(self.prefix_indices)
 
 def make_workload(n: int, *, seed: int) -> List[MockReq]:
     """Requests with one of a handful of shared system prompts + a random tail.
@@ -119,7 +123,7 @@ def sglang_compute_deprioritized(queue: List[MockReq]) -> set:
         m = tree.match_prefix(
             MatchPrefixParams(key=RadixKey(token_ids=prefix_ids, extra_key=r.extra_key))
         )
-        if len(m.device_indices) >= DEPRIORITIZE_THRESHOLD:
+        if m.device_prefix_len >= DEPRIORITIZE_THRESHOLD:
             deprioritized.add(r.rid)
         else:
             tree.insert(
@@ -147,7 +151,7 @@ def peek_compute_deprioritized(queue: List[MockReq]) -> set:
 def run_policy(queue: List[MockReq], deprioritized: set) -> List[int]:
     """Apply sglang's own sort function. Returns the final rid order."""
     q = list(queue)  # don't mutate caller
-    SchedulePolicy._sort_by_longest_prefix(q, deprioritized)
+    LpmRanker().sort(q, deprioritized)
     return [r.rid for r in q]
 
 # ---------------------------------------------------------------------------
@@ -213,7 +217,7 @@ def test_full_policy_parity_all_bypass_inbatch() -> None:
 
 # ==========================================================================
 # End-to-end parity: peek_lpm path (peek_sort_inplace + Rust lpm_sort_order)
-# vs sglang's SchedulePolicy._sort_by_longest_prefix.
+# vs sglang's LpmRanker.sort.
 # ==========================================================================
 
 def _run_peek_lpm_pipeline(queue: List[MockReq]) -> List[int]:

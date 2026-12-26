@@ -23,6 +23,11 @@ Split into two groups:
 
 import pytest
 pytest.importorskip("sglang")
+from importlib.metadata import version as _dist_version
+
+if not _dist_version("sglang").startswith("0.5.9"):
+    pytest.skip("peek.offline's source patches target sglang 0.5.9 only",
+                allow_module_level=True)
 
 pytestmark = pytest.mark.engine
 

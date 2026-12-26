@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Install peek + sglang 0.5.23 (CUDA 13; needs an NVIDIA driver >= ~580).
+# Install peek + sglang 1.0.1 (CUDA 13; needs an NVIDIA driver >= ~580).
 # The paper's evaluation ran on sglang 0.5.9: check out tag v0.1.0-sglang0.5.9
 # for that setup (it also carries peek.offline's 0.5.9 source patches).
 # Idempotent: re-running is safe. Each step skips if already satisfied.
@@ -35,12 +35,12 @@
 #   SKIP_SGLANG=1      Don't install sglang (already installed)
 #   SKIP_BENCH=1       Don't install bench deps
 #   SKIP_LIBNUMA=1     Don't apt-install libnuma-dev (already present)
-#   SGLANG_VERSION     Override pinned sglang version (default 0.5.23). peek's
-#                      online hook targets 0.5.23's scheduler/UnifiedRadixCache.
+#   SGLANG_VERSION     Override pinned sglang version (default 1.0.1). peek's
+#                      online hook targets 1.0.1's scheduler/UnifiedRadixCache.
 #   SKIP_CUDA13=1      Don't install the env-local CUDA 13 toolkit wheels
-#   NVCC_VER           Pinned cu13 nvcc/nvvm/crt wheel version (default 13.4.92)
+#   NVCC_VER           Pinned cu13 nvcc/nvvm/crt wheel version (default 13.2.86)
 #   LOCK_FILE          pip constraints for sglang's dependency set (default
-#                      scripts/requirements-sglang-0.5.23-cu13.lock; empty = none)
+#                      scripts/requirements-sglang-1.0.1-cu13.lock; empty = none)
 #
 # Engine-coexistence note: sglang and vllm pin incompatible torch versions
 # and CANNOT share one Python env. Use install_peek_vllm.sh in a separate
@@ -56,9 +56,9 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SGLANG="${SKIP_SGLANG:-0}"
 SKIP_BENCH="${SKIP_BENCH:-0}"
 SKIP_LIBNUMA="${SKIP_LIBNUMA:-0}"
-SGLANG_VERSION="${SGLANG_VERSION:-0.5.23}"
-NVCC_VER="${NVCC_VER:-13.4.92}"
-LOCK_FILE="${LOCK_FILE-$REPO_ROOT/scripts/requirements-sglang-0.5.23-cu13.lock}"
+SGLANG_VERSION="${SGLANG_VERSION:-1.0.1}"
+NVCC_VER="${NVCC_VER:-13.2.86}"
+LOCK_FILE="${LOCK_FILE-$REPO_ROOT/scripts/requirements-sglang-1.0.1-cu13.lock}"
 
 echo "[peek+sglang] repo=$REPO_ROOT"
 echo "[peek+sglang] python=$($PY --version 2>&1)  ($(command -v "$PY"))"
@@ -140,8 +140,8 @@ echo "[peek+sglang] maturin: $("$PY" -m maturin --version 2>&1 || maturin --vers
 # ---------- 3. Build + install peek (Rust + Python wheel) ----------------
 SKIP_BUILD_AUTO=0
 if [[ "$SKIP_BUILD" != "1" && "${FORCE_BUILD:-0}" != "1" ]]; then
-  # CacheMirror is the newest native class: an older build lacks it and must be rebuilt.
-  if "$PY" -c "from peek._core import CacheMirror, PendingTree; PendingTree()" 2>/dev/null; then
+  # min_cluster_depth is the newest native argument: an older build lacks it and must be rebuilt.
+  if "$PY" -c "from peek._core import PendingTree; PendingTree().all_cluster_info(min_depth=0)" 2>/dev/null; then
     echo "[peek+sglang] peek already built and importable; skipping maturin (FORCE_BUILD=1 to rebuild)"
     SKIP_BUILD_AUTO=1
   fi
@@ -159,7 +159,7 @@ else
 fi
 
 # ---------- 4. CUDA 13 toolkit (env-local) + sglang engine ----------------
-# sglang 0.5.23 ships torch 2.14 / CUDA 13 wheels and JIT-compiles kernels at
+# sglang 1.0.1 ships torch 2.15 / CUDA 13 wheels and JIT-compiles kernels at
 # server start (tvm_ffi -> nvcc). Install the cu13 toolkit as wheels inside the
 # env so nvcc is 13.x regardless of the box's system CUDA; nvidia-cuda-cccl is
 # required (cuda_fp16.h pulls <nv/target> from the CCCL headers).

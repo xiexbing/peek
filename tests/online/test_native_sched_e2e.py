@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end (CPU): peek's real patched SchedulePolicy.calc_priority on a real
-sglang 0.5.23 Python UnifiedTreeCore, with the native mirror dual-walk and the
+"""End-to-end (CPU): peek's real patched SchedulePlanner.calc_priority on a real
+sglang Python UnifiedTreeCore, with the native mirror dual-walk and the
 native cLPM sort ON and both verifiers ON. Over many scheduling ticks with
 arrivals, admissions (which insert into the cache, splitting nodes), evictions
 and a reset, the native results must never disagree with the Python reference.
@@ -53,8 +53,14 @@ SCRIPT = textwrap.dedent(r'''
     Scheduler.process_input_requests = lambda self, recv_reqs: None
     Scheduler.get_next_batch_to_run = lambda self, *a, **k: None
 
+    import sglang.srt.runtime_context as rc
+    rc.get_parallel = lambda: SimpleNamespace(tp_size=1, pp_size=1)
+
     import peek.online.engines.sglang.patch_hook as ph
-    from sglang.srt.managers.schedule_policy import SchedulePolicy, CacheAwarePolicy
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+    from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
+    from sglang.srt.sampling.sampling_params import SamplingParams
     import peek.online.lpm_integration as L
     sys.path.insert(0, sys.argv[1])
     import test_cache_mirror as T
@@ -68,19 +74,18 @@ SCRIPT = textwrap.dedent(r'''
         def root_node(self):
             return core.root_node
 
-    policy = SchedulePolicy.__new__(SchedulePolicy)
-    policy.policy = CacheAwarePolicy.LPM
-    policy.tree_cache = Cache()
+    planner = SchedulePlanner.__new__(SchedulePlanner)
+    planner.ranker = LpmRanker()
+    planner._lpm_with_priority = False
+    planner._bounded = None
+    planner.tree_cache = Cache()
+    planner._touch_waiting_prefixes = lambda *a: None    # needs a server config
     sched = SimpleNamespace(waiting_queue=[], running_batch=None)
 
-    class Req:
-        def __init__(self, rid, toks):
-            self.rid = rid
-            self.origin_input_ids = array("q", toks)
-            self.output_ids = array("q")
-            self.prefix_indices = None
-            self.extra_key = None
-            self.cache_salt = None
+    def make_req(rid, toks):
+        r = Req(rid, "", array("q", toks), SamplingParams())
+        r.time_stats.set_wait_queue_entry_time()
+        return r
 
     rng = random.Random(int(sys.argv[2]))
     V = 50
@@ -90,10 +95,15 @@ SCRIPT = textwrap.dedent(r'''
         for _ in range(rng.randrange(0, 4)):          # arrivals
             g = groups[min(int(rng.paretovariate(1.0)) - 1, 7)]
             toks = g[: rng.randrange(len(g) // 2, len(g) + 1)] + [rng.randrange(V) for _ in range(rng.randrange(0, 30))]
-            sched.waiting_queue.append(Req(f"q{nid}", toks)); nid += 1
+            sched.waiting_queue.append(make_req(f"q{nid}", toks)); nid += 1
         Scheduler.process_input_requests(sched, [])    # peek _sync
         Scheduler.get_next_batch_to_run(sched)         # peek _sync (pre-pick)
-        SchedulePolicy.calc_priority(policy, sched.waiting_queue)
+        if not sched.waiting_queue:
+            continue
+        before = {r.rid for r in sched.waiting_queue}
+        sched.waiting_queue = planner.calc_priority(sched.waiting_queue)
+        assert {r.rid for r in sched.waiting_queue} == before
+        assert planner._peek_ranked
         k = rng.randrange(0, 3)                        # admit head of the order
         for r in sched.waiting_queue[:k]:
             T._insert(core, list(r.origin_input_ids))

@@ -14,7 +14,7 @@
 
 """Stress test peek against sglang's actual LPM primitives.
 
-sglang's `SchedulePolicy._compute_prefix_matches` (schedule_policy.py) uses two
+sglang's `SchedulePlanner._compute_prefix_matches` (schedule_policies/planner.py) uses two
 things to sort the waiting queue by longest prefix match:
 
   1. The *main* tree_cache, for "how much of this request's prefix is already in
@@ -51,7 +51,7 @@ from typing import List, Sequence, Tuple
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import (
     IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD as DEPRIORITIZE_THRESHOLD,
 )
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
@@ -96,7 +96,7 @@ def make_workload(
 
 # ---------------------------------------------------------------------------
 # sglang in-batch logic, extracted. Mirrors the else-branch of
-# SchedulePolicy._compute_prefix_matches -- the part that uses the
+# SchedulePlanner._compute_prefix_matches -- the part that uses the
 # waiting-queue radix tree.
 # ---------------------------------------------------------------------------
 
@@ -108,7 +108,7 @@ def sglang_inbatch_pass(reqs: Sequence[Req]) -> Tuple[dict, set]:
         m = tree.match_prefix(
             MatchPrefixParams(key=RadixKey(token_ids=list(r.tokens), extra_key=None))
         )
-        in_batch_len = len(m.device_indices)
+        in_batch_len = m.device_prefix_len
         match_lens[r.rid] = in_batch_len
         if in_batch_len >= DEPRIORITIZE_THRESHOLD:
             deprioritized.add(r.rid)

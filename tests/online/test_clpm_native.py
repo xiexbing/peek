@@ -78,6 +78,7 @@ OPTS = list(itertools.product(
     [0.0, 0.5, 3.0],               # age_alpha
     [0.0, 0.3, 0.7, 1.0],          # big_lane_share
     [(32, 32), (-1, 32), (0, 0), (1, 64), (64, 1)],  # (check, deprio) thresholds
+    [0, 8, 32],                    # min_cluster_depth
 ))
 
 
@@ -86,10 +87,11 @@ def test_native_equals_reference(seed, monkeypatch):
     import time
     monkeypatch.setattr(time, "time", lambda: 1_000_000.0)
     rng = random.Random(seed)
-    for gm, dyn, alpha, share, (ct, dt) in rng.sample(OPTS, 60):
+    for gm, dyn, alpha, share, (ct, dt), mcd in rng.sample(OPTS, 60):
         pt, q, r2i, mh, arr = _queue(rng)
         kw = dict(check_threshold=ct, deprioritize_threshold=dt, age_alpha=alpha,
-                  big_lane_share=share, group_major=gm, dynamic_lane=dyn)
+                  big_lane_share=share, group_major=gm, dynamic_lane=dyn,
+                  min_cluster_depth=mcd)
         # two consecutive cycles: the EMA carries state between them
         st0, ss0 = copy.deepcopy(L._dyn_lane_state), copy.deepcopy(L._dyn_lane_stats)
         ref = [_run(L.peek_clpm_sort_inplace, pt, q, r2i, mh, arr, kw) for _ in range(2)]

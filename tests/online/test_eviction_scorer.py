@@ -59,7 +59,7 @@ def _prio(t):  # what get_priority consumes: value*(1+levels), path_len
 
 class _Key:
     def __init__(self, toks):
-        self.token_ids = array("q", toks)  # sglang 0.5.23 RadixKey.token_ids
+        self.token_ids = array("q", toks)  # sglang RadixKey.token_ids
 
 
 class _Node:

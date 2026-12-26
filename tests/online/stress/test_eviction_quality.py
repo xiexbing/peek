@@ -58,8 +58,13 @@ class _MockAllocator:
     """Minimal allocator satisfying RadixCache.evict's needs."""
 
     device = "cpu"
+    page_size = 1
+    tree_page_size = 1
 
     def free(self, _value) -> None:  # pragma: no cover - trivial
+        pass
+
+    def free_segment(self, _value, *, start_pos) -> None:
         pass
 
 def _make_cache() -> RadixCache:
@@ -77,7 +82,7 @@ def _match_len(cache: RadixCache, tokens: List[int]) -> int:
     m = cache.match_prefix(
         MatchPrefixParams(key=RadixKey(token_ids=tokens, extra_key=None))
     )
-    return len(m.device_indices)
+    return m.device_prefix_len
 
 def _reprefill_cost(pending: List[List[int]], cache: RadixCache) -> int:
     """Cost = sum over pending reqs of (len(tokens) - cache match) -- the

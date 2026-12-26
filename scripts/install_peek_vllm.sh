@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Install peek + vllm 0.19.1 (the canonical W-series engine for vllm).
+# Install peek + vllm 0.36.0 (needs Python >= 3.11).
+# The paper's evaluation ran on vllm 0.19.1: check out tag v0.1.0-sglang0.5.9.
 # Idempotent: re-running is safe. Each step skips if already satisfied.
 #
 # Usage:
@@ -32,7 +33,7 @@
 #                     (default: auto-skip when peek already imports cleanly)
 #   SKIP_VLLM=1       Don't install vllm (already installed)
 #   SKIP_BENCH=1      Don't install bench deps
-#   VLLM_VERSION      Override pinned vllm version (default 0.19.1)
+#   VLLM_VERSION      Override pinned vllm version (default 0.36.0)
 #
 # Engine-coexistence note: vllm and sglang pin incompatible torch versions
 # and CANNOT share one Python env. Use install_peek_sglang.sh in a separate
@@ -47,7 +48,7 @@ SKIP_RUST="${SKIP_RUST:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_VLLM="${SKIP_VLLM:-0}"
 SKIP_BENCH="${SKIP_BENCH:-0}"
-VLLM_VERSION="${VLLM_VERSION:-0.19.1}"
+VLLM_VERSION="${VLLM_VERSION:-0.36.0}"
 
 echo "[peek+vllm] repo=$REPO_ROOT"
 echo "[peek+vllm] python=$($PY --version 2>&1)  ($(command -v "$PY"))"
@@ -114,7 +115,8 @@ echo "[peek+vllm] maturin: $("$PY" -m maturin --version 2>&1 || maturin --versio
 # ---------- 3. Build + install peek (Rust + Python wheel) ----------------
 SKIP_BUILD_AUTO=0
 if [[ "$SKIP_BUILD" != "1" && "${FORCE_BUILD:-0}" != "1" ]]; then
-  if "$PY" -c "import peek; from peek import PendingTree; PendingTree()" 2>/dev/null; then
+  # min_cluster_depth is the newest native argument: an older build lacks it and must be rebuilt.
+  if "$PY" -c "from peek._core import PendingTree; PendingTree().all_cluster_info(min_depth=0)" 2>/dev/null; then
     echo "[peek+vllm] peek already built and importable; skipping maturin (FORCE_BUILD=1 to rebuild)"
     SKIP_BUILD_AUTO=1
   fi
@@ -159,6 +161,11 @@ fi
 
 # ---------- 6. (optional) apply offline source-level patches -------------
 if [[ "${APPLY_OFFLINE_PATCHES:-0}" == "1" ]]; then
+  if [[ "$VLLM_VERSION" != "0.19.1" ]]; then
+    echo "[peek+vllm] ERROR: peek.offline's source patches target vllm 0.19.1 only;" \
+         "set VLLM_VERSION=0.19.1 in a separate env." >&2
+    exit 1
+  fi
   echo "[peek+vllm] applying offline source-level patches to vllm"
   "$PY" -m peek.offline.install vllm
 fi
@@ -178,8 +185,8 @@ echo "    --model <hf-id> \\"
 echo "    --enable-prefix-caching \\"
 echo "    --gpu-memory-utilization 0.9"
 echo
-echo "[peek+vllm] To run with PEEK OFFLINE (queue-aware eviction):"
-echo "  APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh   # one-time"
+echo "[peek+vllm] To run with PEEK OFFLINE (queue-aware eviction; vllm 0.19.1 only):"
+echo "  VLLM_VERSION=0.19.1 APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh   # one-time"
 echo "  python -m vllm.entrypoints.openai.api_server \\"
 echo "    --model <hf-id> \\"
 echo "    --enable-prefix-caching"

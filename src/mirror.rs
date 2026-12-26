@@ -14,7 +14,7 @@
 
 //! Native mirror of sglang's radix-cache *structure* (token edges only).
 //!
-//! sglang 0.5.23's Python tree core changes its structure in exactly five
+//! sglang's Python tree core changes its structure in exactly five
 //! places: `_add_new_node`, `insert_host`, `_split_node`,
 //! `_remove_leaf_from_parent`, and `reset`. peek hooks those and replays them
 //! here, keyed by sglang's node id. The mirror then lets the scheduler compute

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keep a native mirror (``peek._core.CacheMirror``) of sglang 0.5.23's
+"""Keep a native mirror (``peek._core.CacheMirror``) of sglang's
 Python tree-core structure, so the scheduler's dual-walk runs in Rust.
 
 sglang's ``UnifiedTreeCore`` changes its token structure in exactly five
@@ -27,9 +27,12 @@ instance's mirror (``tree_core._peek_mirror``):
 
 The walk then matches ``cache_match.stepwise_matcher`` exactly (it descends
 ``children`` by first token over every node, whatever tier holds its KV).
-Anything the mirror cannot represent exactly -- page_size != 1, extra_key /
-cache_salt namespaces, bigram keys, key limits -- marks it broken, and the
-scheduler falls back to the Python dual-walk. Never guesses.
+Namespaced nodes (LoRA ``extra_key``, ``cache_salt``) are skipped: a namespaced
+subtree never holds an un-namespaced prefix, so the mirror stays exact for the
+requests the walk ranks (it never ranks a namespaced one). Anything else the
+mirror cannot represent exactly -- page_size != 1, bigram keys, key limits,
+media identities, token ids outside u32 -- marks it broken, and the scheduler
+matches per request instead. Never guesses. Tested against sglang 1.0.1.
 """
 
 from __future__ import annotations
@@ -44,28 +47,37 @@ _log = logging.getLogger(__name__)
 _installed = False
 
 
-def _key_ok(key: Any) -> Optional[str]:
-    if getattr(key, "extra_key", None) is not None:
-        return "extra_key namespace"
-    if getattr(key, "cache_salt", None) is not None:
-        return "cache_salt namespace"
+def _namespaced(key: Any) -> bool:
+    return (getattr(key, "extra_key", None) is not None
+            or getattr(key, "cache_salt", None) is not None)
+
+
+def _unmirrorable(key: Any) -> Optional[str]:
     if getattr(key, "is_bigram", False):
         return "bigram key"
     if getattr(key, "limit", None) is not None:
         return "limited key"
+    media = getattr(key, "media_identity", None)
+    if media is not None and media.boundaries:
+        return "media identity"
     return None
 
 
 def _add(m: CacheMirror, parent_id: int, node_id: int, key: Any) -> None:
-    why = _key_ok(key)
+    if _namespaced(key):
+        return
+    why = _unmirrorable(key)
     if why is not None:
         m.mark_broken(f"{why} at node {node_id}")
         return
     t = key.token_ids
     if isinstance(t, array) and t.typecode == "q":
         m.add(parent_id, node_id, t.tobytes())
-    else:
+        return
+    try:
         m.add_list(parent_id, node_id, list(t))
+    except (OverflowError, TypeError):
+        m.mark_broken(f"unmirrorable token at node {node_id}")
 
 
 def bootstrap(tree_core: Any) -> CacheMirror:
@@ -119,7 +131,7 @@ def install_hooks() -> None:
     def _split_node(self, key, child, split_len, *a, **k):
         out = o_split(self, key, child, split_len, *a, **k)
         m = self.__dict__.get("_peek_mirror")
-        if m is not None:
+        if m is not None and not _namespaced(child.key):
             m.split(int(child.id), int(out[0].id), int(split_len))
         return out
 
@@ -127,7 +139,7 @@ def install_hooks() -> None:
         nid = int(node.id)
         out = o_remove(self, node, *a, **k)
         m = self.__dict__.get("_peek_mirror")
-        if m is not None:
+        if m is not None and not _namespaced(node.key):
             m.remove(nid)
         return out
 

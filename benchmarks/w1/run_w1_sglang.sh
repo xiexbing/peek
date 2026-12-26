@@ -263,7 +263,7 @@ FULL_RESTART="${FULL_RESTART:-0}"
 # the silent-no-op failure mode (PEEK_ONLINE_* env vars set but patch_hook
 # never imported into the engine process).
 "$PY" -c "import peek.online.engines.sglang.patch_hook" 2>/dev/null \
-  || { echo "[w1] preflight FAIL: peek.online.engines.sglang.patch_hook not importable -- run 'maturin develop --release' and 'pip install sglang[all]==0.5.9' first"; exit 1; }
+  || { echo "[w1] preflight FAIL: peek.online.engines.sglang.patch_hook not importable -- run 'maturin develop --release' and 'pip install sglang[all]' (version: see README) first"; exit 1; }
 [[ -f "$SITECUSTOMIZE_DIR/sitecustomize.py" ]] \
   || { echo "[w1] preflight FAIL: sitecustomize shim missing: $SITECUSTOMIZE_DIR/sitecustomize.py"; exit 1; }
 

@@ -20,6 +20,12 @@ scratch disk for the HuggingFace cache is sufficient. CUDA 12.x driver.
 
 ## Software pins
 
+> These are the paper's pins; check out tag `v0.1.0-sglang0.5.9` to use them.
+> `main` targets SGLang 1.0.1 and vLLM 0.36.0, whose CLIs dropped options the
+> workload scripts use: SGLang `--disable-cuda-graph` (W1/W2/W5 with
+> `DISABLE_CUDA_GRAPH=1`) and `sglang.bench_serving` (W4), and vLLM
+> `--no-enable-prefix-caching` (W1 `fcfs_lru`).
+
 | component        | version           | source                                |
 | ---------------- | ----------------- | ------------------------------------- |
 | Python           | 3.12.13           | `>=3.9` works for the runtime; 3.12 is what we tested |

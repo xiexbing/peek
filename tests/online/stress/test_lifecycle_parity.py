@@ -82,7 +82,7 @@ def _sglang_rebuild(queue: List[MockReq]) -> RadixCache:
 
 def _sglang_match_len(tree: RadixCache, tokens: Tuple[int, ...]) -> int:
     m = tree.match_prefix(MatchPrefixParams(key=RadixKey(token_ids=list(tokens), extra_key=None)))
-    return len(m.device_indices)
+    return m.device_prefix_len
 
 def _assert_state_parity(
     peek_tree: PendingTree,

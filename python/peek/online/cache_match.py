@@ -112,3 +112,38 @@ def stepwise_matcher(cache_root: Any) -> Tuple[Callable, Any]:
         return i, (node, key, off)
 
     return step, (cache_root, [], 0)
+
+
+def device_prefix_reader(cache_root: Any, limit: int) -> Callable[[Any], int]:
+    """Reader of each request's device-resident prefix, up to ``limit`` tokens.
+
+    Under HiCache the dual-walk's hit spans device and host, while stock LPM's
+    in-batch check reads the device prefix alone. Requests sharing their first
+    ``limit`` tokens share the answer, so the cache is walked once per distinct
+    head. Use within one pass only: moving a prefix between tiers leaves the
+    tree's structure unchanged."""
+    memo: dict = {}
+
+    def read(req: Any) -> int:
+        head = tuple(req.origin_input_ids[:limit])
+        if len(head) < limit:
+            head += tuple((req.output_ids or ())[: limit - len(head)])
+        found = memo.get(head)
+        if found is None:
+            node, n = cache_root, 0
+            while n < len(head):
+                child = node.children.get(head[n])
+                # A node leaves the device only after its children, so the
+                # device-resident part of a path is a prefix of it.
+                if child is None or child.evicted:
+                    break
+                edge = tuple(child.key.token_ids[: len(head) - n])
+                c = _common_len(edge, 0, head, n, len(edge))
+                n += c
+                if c < len(child.key):
+                    break
+                node = child
+            found = memo[head] = n
+        return found
+
+    return read

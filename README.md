@@ -25,16 +25,16 @@ the submitted paper; offline mode is documented in Appendix~A).
 
 | mode | engine | version on `main` |
 | ---- | ------ | ----------------- |
-| `peek.online` | SGLang | **0.5.23** (CUDA 13, torch 2.14) |
-| `peek.online` | vLLM   | 0.19.1 |
-| `peek.offline` | SGLang / vLLM | 0.5.9 / 0.19.1 -- source-level patches; SGLang 0.5.9 only via tag `v0.1.0-sglang0.5.9` |
+| `peek.online` | SGLang | **1.0.1** (CUDA 13, torch 2.15, Python >= 3.11) |
+| `peek.online` | vLLM   | **0.36.0** (torch 2.14, Python >= 3.11) |
+| `peek.offline` | SGLang / vLLM | 0.5.9 / 0.19.1 -- source-level patches; other versions are refused. SGLang 0.5.9 only via tag `v0.1.0-sglang0.5.9` |
 
-The paper's evaluation ran on SGLang 0.5.9. That code is preserved at tag
+The paper's evaluation ran on SGLang 0.5.9 and vLLM 0.19.1. That code is preserved at tag
 [`v0.1.0-sglang0.5.9`](https://github.com/xiexbing/peek/tree/v0.1.0-sglang0.5.9);
 check it out to reproduce the paper exactly or to use offline mode with SGLang.
 
-**SGLang 0.5.23 notes.** 0.5.23 replaced `RadixCache` with `UnifiedRadixCache`
-on a Rust tree core by default. PEEK's online hook pins the *Python* tree core
+**SGLang 1.0.1 notes.** SGLang runs `UnifiedRadixCache` on a Rust tree core by
+default. PEEK's online hook pins the *Python* tree core
 (`SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python`, set automatically unless you
 override it), because only that core exposes the eviction-priority hook and the
 structural events PEEK needs. On top of it PEEK keeps a native mirror of the
@@ -42,7 +42,21 @@ cache's tree shape (`CacheMirror`), so the pending-tree dual-walk runs as a
 single Rust call and is skipped entirely when neither tree changed; the
 Cluster-LPM order is also computed natively (`PendingTree.clpm_order`), with
 the Python implementation kept as the reference (`PEEK_ONLINE_CLPM_NATIVE=0`,
-`PEEK_ONLINE_CACHE_MIRROR=0` to fall back).
+`PEEK_ONLINE_CACHE_MIRROR=0` to fall back). PEEK orders the queue in
+`SchedulePlanner.calc_priority`; passes it cannot rank exactly (LoRA,
+`cache_salt`, multimodal or session requests in the queue) keep SGLang's own
+order.
+
+**vLLM 0.36.0 notes.** The waiting queue is kept as a radix tree of prefix-cache
+block hashes, and one walk of it replaces a cache lookup per request. PEEK's
+order takes the place of `--cache-aware-admission-window`; priority scheduling
+and engines without prefix caching keep vLLM's own order. For eviction PEEK
+moves its victims to the head of the free queue and lets vLLM allocate them.
+
+**Defaults that differ from the paper's code.** Clusters need a shared prefix of
+at least 32 tokens (`PEEK_ONLINE_CLPM_MIN_CLUSTER_DEPTH=0` restores the paper's
+behaviour), and on vLLM in-batch deferral is off (`PEEK_ONLINE_IN_BATCH_DEPRIO=32`
+restores it).
 
 ## What PEEK does
 
@@ -89,9 +103,9 @@ For a full single-command bootstrap on a fresh box (Rust toolchain +
 conda env + engine + PEEK):
 
 ```bash
-bash scripts/install_peek_sglang.sh                              # peek + sglang 0.5.23 (CUDA 13 driver)
-bash scripts/install_peek_vllm.sh                                # peek + vllm 0.19.1
-APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh        # also apply offline source-level patches
+bash scripts/install_peek_sglang.sh                              # peek + sglang 1.0.1 (CUDA 13 driver)
+bash scripts/install_peek_vllm.sh                                # peek + vllm 0.36.0
+VLLM_VERSION=0.19.1 APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh        # also apply offline source-level patches
 ```
 
 > **Note.** SGLang and vLLM pin incompatible torch versions and cannot
@@ -179,6 +193,7 @@ PEEK_ONLINE_SCHEDULER=1 PEEK_ONLINE_EVICTION=1 PEEK_ONLINE_CLPM=1 \
 | `PEEK_ONLINE_CLPM_GROUP_MAJOR=1`      | group-major admission (sibling-batched, "GM")            |
 | `PEEK_ONLINE_CLPM_DYNAMIC_LANE=1`     | dynamic lane-share controller ("DL", anti-starvation)    |
 | `PEEK_ONLINE_CLPM_BIGLANE_SHARE=0.7`  | static cache-locality lane share (DYNAMIC\_LANE off)     |
+| `PEEK_ONLINE_CLPM_MIN_CLUSTER_DEPTH=32` | shortest shared prefix, in tokens, that forms a cluster (0: any) |
 | `PEEK_ONLINE_EVICTION_MODE=cluster`   | one of `plain` / `cluster` / `recency` / `decay`         |
 | `PEEK_ONLINE_PHASE_TRACKING=1`        | per-rid arrival/admission/completion dump (debug)        |
 
@@ -197,8 +212,8 @@ PEEK_ONLINE_EVICTION_MODE=cluster
 ## Offline mode -- batched / scheduler-side
 
 `peek.offline` patches the engine's source files directly (under
-`sglang_patches/` and `vllm_patches/`; SGLang 0.5.9 only -- use tag
-`v0.1.0-sglang0.5.9`, other SGLang versions are left untouched), adding a `queue-aware` cache
+`sglang_patches/` and `vllm_patches/`; SGLang 0.5.9 -- use tag
+`v0.1.0-sglang0.5.9` -- and vLLM 0.19.1; other versions are left untouched), adding a `queue-aware` cache
 eviction policy that activates the offline scheduler. The patches are
 applied automatically the first time `peek.offline` is imported.
 
@@ -350,8 +365,10 @@ peek/
 │   │   ├── eviction.py                 Queue-aware eviction strategy
 │   │   ├── policy.py
 │   │   └── engines/
-│   │       ├── sglang/patch_hook.py    Monkey-patches for sglang 0.5.23
-│   │       └── vllm/patch_hook.py      Monkey-patches for vllm v1 (0.19.1)
+│   │       ├── sglang/patch_hook.py    Monkey-patches for sglang 1.0.1
+│   │       ├── sglang/pending_queue.py Keeps the pending tree in step with sglang's queue
+│   │       ├── vllm/patch_hook.py      Monkey-patches for vllm v1 (0.36.0)
+│   │       └── vllm/block_tree.py      Waiting requests as a tree of block hashes
 │   └── offline/
 │       ├── install.py                  Patch installer
 │       ├── trie.py                     Prefix trie + DFS reorder
@@ -396,8 +413,8 @@ pytest tests/
 
 | component | version |
 | --------- | ------- |
-| sglang    | 0.5.23 (online; torch 2.14.1, CUDA 13) -- 0.5.9 at tag `v0.1.0-sglang0.5.9` |
-| vllm      | 0.19.1 (torch 2.9.1) |
+| sglang    | 1.0.1 (online; torch 2.15.0, CUDA 13) -- 0.5.9 at tag `v0.1.0-sglang0.5.9` |
+| vllm      | 0.36.0 (online; torch 2.14.0) -- 0.19.1 for offline mode |
 | Python    | 3.12    |
 | Rust      | stable  |
 

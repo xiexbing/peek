@@ -16,7 +16,7 @@
 
 Measures the raw cost of *building* each tree from N pending requests. This is
 the per-pass cost sglang pays today -- it resets and rebuilds its in-batch
-waiting_queue_radix_tree every scheduling pass (schedule_policy.py:190).
+waiting_queue_radix_tree every scheduling pass (schedule_policies/planner.py).
 
 Two angles:
 

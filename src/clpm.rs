@@ -15,8 +15,9 @@
 //! Native Cluster-LPM ordering: a line-for-line port of
 //! `peek.online.lpm_integration.peek_clpm_sort_inplace` (same keys, same
 //! stable sorts, same f64 arithmetic in the same order), so the order and the
-//! deprioritized set are identical. The Python version stays as the reference
-//! and as the fallback.
+//! deprioritized set are identical at `min_cluster_depth = 0` (the Python
+//! version's `all_cluster_info` has no minimum depth). The Python version
+//! stays as the reference and as the fallback.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -35,6 +36,18 @@ pub struct ClpmParams {
     pub dynamic_lane: bool,
     pub slo_budget_s: f64,
     pub prev_b: f64,
+    /// Shortest shared prefix, in tokens, that forms a cluster (0 = any).
+    pub min_cluster_depth: usize,
+    /// Fairness lane: a request that has waited at least `slo_budget_s` leads
+    /// it by arrival, whatever its section. Otherwise the lane sorts by
+    /// section first, so an old cold request waits behind every newer warm one
+    /// (0.3.0 behaviour, the default).
+    pub aged_first: bool,
+    /// With `aged_first`: the oldest aged request (by arrival) goes to
+    /// position 0 of the whole order. The caller sets it when its fairness
+    /// credit is due, so the lane's share holds across calls even when only
+    /// position 0 is admitted per call.
+    pub aged_lead: bool,
 }
 
 /// Dynamic-lane controller outputs for the caller's stats/state.
@@ -48,8 +61,9 @@ pub struct DynLane {
 }
 
 pub enum ClpmOut {
-    /// (admission order as queue indices, deprioritized queue indices, dyn-lane)
-    Done(Vec<usize>, Vec<usize>, Option<DynLane>),
+    /// (admission order as queue indices, deprioritized queue indices, dyn-lane,
+    /// the queue index `aged_lead` moved to position 0, if any)
+    Done(Vec<usize>, Vec<usize>, Option<DynLane>, Option<usize>),
     /// A request's current token length disagrees with the pending tree's copy
     /// (e.g. sglang rewrote an aborted request's prompt): the caller must use
     /// the Python reference for this cycle.
@@ -73,8 +87,13 @@ pub fn clpm_order(
     p: &ClpmParams,
 ) -> ClpmOut {
     let n = rids.len();
-    let req_scores = pt.req_scores_map();
-    let all_info = pt.cluster_info_map();
+    // Only the score-sorted lane A reads per-request scores; group-major skips it.
+    let req_scores = if p.group_major {
+        FxHashMap::default()
+    } else {
+        pt.req_scores_map()
+    };
+    let all_info = pt.cluster_info_map(p.min_cluster_depth);
 
     // Pass 1: sections via in-batch prefix claims (queue order).
     let check_disabled = p.check_threshold < 0 || p.deprioritize_threshold < 0;
@@ -164,7 +183,12 @@ pub fn clpm_order(
 
     // Pass 2: per-request keys.
     let mut lane_a: Vec<(i64, i64, i64, i64, i64)> = Vec::with_capacity(n);
-    let mut lane_b: Vec<(i64, i64, i64)> = Vec::with_capacity(n);
+    // (aged ? 0 : 1, section or 0, arrival, -hit): aged requests lead by
+    // arrival alone; the rest keep (section, arrival, -hit).
+    let mut lane_b: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(n);
+    // Reads p.now directly: `now` above is 0 unless the age or dynamic lane
+    // needs it, and aged_first must work with a fixed share too.
+    let aged_first = p.aged_first && p.has_arrival && p.slo_budget_s > 0.0 && p.now != 0.0;
     let mut gm: Vec<(i64, GKey, i64, i64, i64)> = Vec::with_capacity(n);
     for i in 0..n {
         let mh = main_hits[i];
@@ -186,7 +210,22 @@ pub fn clpm_order(
         let info = info_of(i);
         let cluster_size = info.map(|x| x.2 as i64).unwrap_or(0);
         lane_a.push((sec, -effective_mh, -req_score, -cluster_size, arrival_ns));
-        lane_b.push((sec, arrival_ns, -mh));
+        // Only a request outside any cluster counts as aged: a clustered one
+        // is admitted with its cluster, and pulling it ahead splits the
+        // cluster. An absent arrival (NaN or 0, as in pass 1) never counts.
+        let single = match info {
+            None => true,
+            Some((_, _, size)) => size < 2,
+        };
+        let aged = aged_first && single && {
+            let a = arrival[i];
+            !a.is_nan() && a != 0.0 && p.now - a >= p.slo_budget_s
+        };
+        lane_b.push(if aged {
+            (0, 0, arrival_ns, -mh)
+        } else {
+            (1, sec, arrival_ns, -mh)
+        });
         let (gkey, gscore) = match info {
             Some((node, depth, size)) if size >= 2 => {
                 (GKey::Group(node), depth as i64 * size as i64)
@@ -280,5 +319,18 @@ pub fn clpm_order(
         }
         out
     };
-    ClpmOut::Done(order, deprio, dyn_out)
+    let mut order = order;
+    let mut led = None;
+    if aged_first && p.aged_lead {
+        // Oldest aged request: lane B's head when one is aged (O(n) scan).
+        let lead = (0..n)
+            .filter(|&i| lane_b[i].0 == 0)
+            .min_by_key(|&i| (lane_b[i].2, lane_b[i].3, i));
+        if let Some(lead) = lead {
+            let pos = order.iter().position(|&i| i == lead).unwrap();
+            order[..=pos].rotate_right(1);
+            led = Some(lead);
+        }
+    }
+    ClpmOut::Done(order, deprio, dyn_out, led)
 }

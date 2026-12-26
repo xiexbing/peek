@@ -28,6 +28,8 @@ from pathlib import Path
 
 _PATCHES_DIR = Path(__file__).parent / "sglang_patches"
 _SGLANG_OFFLINE_VERSION = "0.5.9"
+# Likewise for the vLLM source patches.
+_VLLM_OFFLINE_VERSION = "0.19.1"
 _VLLM_PATCHES_DIR = Path(__file__).parent / "vllm_patches"
 
 
@@ -120,6 +122,22 @@ def patch_vllm(force: bool = False) -> bool:
 
     if not force and _is_vllm_patched():
         return True
+
+    # On any other version the regex patches half-apply and break the install
+    # (0.36.0: BlockPool.__init__ raises NameError), so refuse.
+    try:
+        from importlib.metadata import version as _dist_version
+
+        vllm_version = _dist_version("vllm")
+    except Exception:
+        vllm_version = "unknown"
+    if not vllm_version.startswith(_VLLM_OFFLINE_VERSION):
+        print(
+            f"peek: offline vllm patches target vllm {_VLLM_OFFLINE_VERSION}; "
+            f"found {vllm_version}, not patching",
+            file=sys.stderr,
+        )
+        return False
 
     install_script = _VLLM_PATCHES_DIR / "install.py"
     if not install_script.exists():

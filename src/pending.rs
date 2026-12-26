@@ -64,14 +64,19 @@ impl PendingTree {
         result
     }
 
-    /// Deepest `pending_count >= 2` non-root ancestor per rid (None = singleton).
-    pub(crate) fn cluster_info_map(&self) -> FxHashMap<Rid, Option<(NodeId, usize, u32)>> {
+    /// Deepest `pending_count >= 2` non-root ancestor per rid whose shared
+    /// prefix is at least `min_depth` tokens (None = singleton). A shallow
+    /// shared head, such as a chat template, does not make requests a cluster.
+    pub(crate) fn cluster_info_map(
+        &self,
+        min_depth: usize,
+    ) -> FxHashMap<Rid, Option<(NodeId, usize, u32)>> {
         let mut out: FxHashMap<Rid, Option<(NodeId, usize, u32)>> = FxHashMap::default();
         out.reserve(self.paths.len());
         let mut stack: Vec<(NodeId, usize, Option<(NodeId, usize, u32)>)> = vec![(ROOT, 0, None)];
         while let Some((node_id, depth, inherited)) = stack.pop() {
             let node = self.tree.node(node_id);
-            let cluster = if node_id != ROOT && node.pending_count >= 2 {
+            let cluster = if node_id != ROOT && node.pending_count >= 2 && depth >= min_depth {
                 Some((node_id, depth, node.pending_count))
             } else {
                 inherited
@@ -181,7 +186,7 @@ impl PyPendingTree {
         Ok(())
     }
 
-    /// `insert` for sglang 0.5.23 token buffers: `origin` / `output` are
+    /// `insert` for sglang token buffers: `origin` / `output` are
     /// `array('q').tobytes()` (int64 native-endian). One memcpy on the Python
     /// side instead of building a 4k-element list. ValueError on duplicate rid
     /// or undecodable bytes.
@@ -243,7 +248,8 @@ impl PyPendingTree {
     /// singleton_frac, age_pressure, raw_b, smoothed_b) or None.
     #[pyo3(signature = (rids, main_hits, tok_lens, arrival, has_arrival, now,
         check_threshold, deprioritize_threshold, age_alpha, big_lane_share,
-        group_major, dynamic_lane, slo_budget_s, prev_b))]
+        group_major, dynamic_lane, slo_budget_s, prev_b, min_cluster_depth=0,
+        aged_first=false, aged_lead=false))]
     #[allow(clippy::too_many_arguments)]
     fn clpm_order(
         &self,
@@ -261,7 +267,11 @@ impl PyPendingTree {
         dynamic_lane: bool,
         slo_budget_s: f64,
         prev_b: f64,
-    ) -> PyResult<Option<(Vec<usize>, Vec<usize>, Option<(u32, u32, f64, f64, f64, f64)>)>> {
+        min_cluster_depth: usize,
+        aged_first: bool,
+        aged_lead: bool,
+        py: Python<'_>,
+    ) -> PyResult<Option<PyObject>> {
         let n = rids.len();
         if main_hits.len() != n || tok_lens.len() != n || arrival.len() != n {
             return Err(PyValueError::new_err("clpm_order: per-request inputs differ in length"));
@@ -269,13 +279,22 @@ impl PyPendingTree {
         let params = ClpmParams {
             check_threshold, deprioritize_threshold, has_arrival, now, age_alpha,
             big_lane_share, group_major, dynamic_lane, slo_budget_s, prev_b,
+            min_cluster_depth, aged_first, aged_lead,
         };
         Ok(match clpm_order(&self.inner, &rids, &main_hits, &tok_lens, &arrival, &params) {
             ClpmOut::StaleTokens => None,
-            ClpmOut::Done(order, deprio, d) => Some((order, deprio, d.map(|d| (
-                d.n_single, d.singles_no_arrival, d.singleton_frac, d.age_pressure,
-                d.raw_b, d.smoothed_b,
-            )))),
+            ClpmOut::Done(order, deprio, d, led) => {
+                let dyn_ = d.map(|d| (
+                    d.n_single, d.singles_no_arrival, d.singleton_frac, d.age_pressure,
+                    d.raw_b, d.smoothed_b,
+                ));
+                // The led index only when asked for, so 3-tuple callers keep working.
+                Some(if aged_lead {
+                    (order, deprio, dyn_, led).into_py(py)
+                } else {
+                    (order, deprio, dyn_).into_py(py)
+                })
+            }
         })
     }
 
@@ -462,8 +481,10 @@ impl PyPendingTree {
     /// Single O(tree_size) DFS that carries the deepest `pending_count >= 2`
     /// node seen so far (root excluded), instead of re-descending every rid's
     /// path from the root (O(N x D)). Same result as per-rid `cluster_info`.
-    fn all_cluster_info(&self) -> HashMap<u64, Option<(u32, usize, u32)>> {
-        self.inner.cluster_info_map().into_iter().collect()
+    /// `min_depth` drops clusters whose shared prefix is shorter than that.
+    #[pyo3(signature = (min_depth = 0))]
+    fn all_cluster_info(&self, min_depth: usize) -> HashMap<u64, Option<(u32, usize, u32)>> {
+        self.inner.cluster_info_map(min_depth).into_iter().collect()
     }
 
     /// Return the token sequence currently stored for `rid`, or None if absent.

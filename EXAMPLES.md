@@ -18,7 +18,7 @@ In every example below, replace `<hf-id>` with a HuggingFace model id
 
 ## 1. Online + SGLang
 
-**Install once** (Rust toolchain + CUDA 13 toolkit + sglang 0.5.23 + peek):
+**Install once** (Rust toolchain + CUDA 13 toolkit + sglang 1.0.1 + peek):
 
 ```bash
 bash scripts/install_peek_sglang.sh
@@ -72,7 +72,7 @@ PEEK_ONLINE_EVICTION=1 PEEK_ONLINE_EVICTION_MODE=cluster \
 
 ## 2. Online + vLLM
 
-**Install once** (Rust toolchain + conda env + vllm 0.19.1 + peek):
+**Install once** (Rust toolchain + conda env + vllm 0.36.0 + peek):
 
 ```bash
 bash scripts/install_peek_vllm.sh
@@ -99,7 +99,7 @@ python -m vllm.entrypoints.openai.api_server \
 ```
 
 > **Note.** `--enable-prefix-caching` is required: peek's hooks
-> (`find_longest_cache_hit` for cLPM, demand index for eviction) all
+> (the cache walk for cLPM, demand index for eviction) all
 > read from vLLM's prefix cache. With APC off, `PEEK_ONLINE_*` flags
 > install but produce no useful change.
 
@@ -125,7 +125,7 @@ PEEK_ONLINE_SCHEDULER=1 PEEK_ONLINE_CLPM=1 PEEK_ONLINE_EVICTION=1 \
 
 > Offline mode patches sglang **0.5.9** source files and refuses any other
 > version. Use tag `v0.1.0-sglang0.5.9` and `SGLANG_VERSION=0.5.9` for this
-> section; `main` targets sglang 0.5.23 for online mode only.
+> section; `main` targets sglang 1.0.1 for online mode only.
 
 **Install once** (apply the source-level patches to sglang's installed files):
 
@@ -172,9 +172,13 @@ PEEK_OFFLINE_ENABLE=1 python my_client.py
 
 ## 4. Offline + vLLM
 
+> Offline mode patches vllm **0.19.1** source files and refuses any other
+> version. Install it in an env separate from the online-mode vllm 0.36.0.
+
 **Install once** (apply the source-level patches to vllm's installed files):
 
 ```bash
+export VLLM_VERSION=0.19.1
 bash scripts/install_peek_vllm.sh
 APPLY_OFFLINE_PATCHES=1 bash scripts/install_peek_vllm.sh
 # OR: python -m peek.offline.install vllm

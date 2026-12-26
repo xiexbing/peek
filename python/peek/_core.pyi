@@ -30,7 +30,9 @@ class PendingTree:
     def singleton_rid_count(self) -> int: ...
     def compute_req_scores(self) -> dict[int, int]: ...
     def cluster_info(self, rid: int) -> tuple[int, int, int] | None: ...
-    def all_cluster_info(self) -> dict[int, tuple[int, int, int] | None]: ...
+    def all_cluster_info(
+        self, min_depth: int = 0
+    ) -> dict[int, tuple[int, int, int] | None]: ...
     def lpm_order(
         self,
         reqs: Sequence[tuple[int, int]],
@@ -81,6 +83,9 @@ class PendingTree:
         dynamic_lane: bool,
         slo_budget_s: float,
         prev_b: float,
+        min_cluster_depth: int = 0,
+        aged_first: bool = False,
+        aged_lead: bool = False,
     ) -> (
         tuple[
             list[int],

@@ -130,7 +130,7 @@ def test_dualwalk_vs_per_rid_realistic(capsys: pytest.CaptureFixture) -> None:
         m = cache.match_prefix(
             MatchPrefixParams(key=RadixKey(token_ids=list(tokens), extra_key=None))
         )
-        return len(m.device_indices)
+        return m.device_prefix_len
 
     # peek dual-walk
     dw_calls = [0]

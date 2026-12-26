@@ -97,7 +97,7 @@ class _ReqLike(Protocol):
 def _inbatch_prefix_key(r, k: int):
     """First k tokens of origin_input_ids + output_ids as a tuple, or None if the
     request is shorter than k. Slices instead of materialising the whole prompt:
-    sglang 0.5.23 stores token ids as array('q'), where list(prompt) costs
+    sglang stores token ids as array('q'), where list(prompt) costs
     ~35-180 us per 4k-token request -- per cold request, per scheduling tick."""
     oi = r.origin_input_ids
     oo = r.output_ids or ()
@@ -173,6 +173,7 @@ def peek_sort_inplace(
     rank_by_cluster_size: bool = True,
     main_hits: Optional[Dict[int, int]] = None,
     peek_lpm_sort: bool = False,
+    check_hits: Optional[Dict[int, int]] = None,
 ) -> Set[str]:
     """Sort waiting_queue in-place using peek's cluster-grouped LPM scheduler.
 
@@ -197,6 +198,10 @@ def peek_sort_inplace(
 
     Setting `rank_by_cluster_size=False` drops keys 2-3 and reproduces
     sglang's vanilla LPM order (for A/B diagnostic runs).
+
+    `check_hits` replaces `main_hits` in the in-batch check only: stock LPM
+    checks the device-resident prefix but sorts by the reusable one, which
+    under HiCache includes host tokens.
 
     Returns the deprioritize set for validation/debugging.
     """
@@ -236,7 +241,8 @@ def peek_sort_inplace(
                 per_rid_sort_info[r.rid] = cluster_node
         if check_disabled:
             continue
-        main_hit = _mh(r)
+        main_hit = (_mh(r) if check_hits is None
+                    else check_hits.get(rid_to_int.get(r.rid), 0))
         if main_hit > check_threshold:
             continue
         prefix_key = _inbatch_prefix_key(r, deprioritize_threshold)
@@ -322,6 +328,7 @@ def peek_clpm_sort_inplace(
     dynamic_lane: bool = False,
     slo_budget_s: float = 2.0,
     now_s: Optional[float] = None,
+    min_cluster_depth: int = 0,
 ) -> Set[str]:
     """Cluster-LPM with weighted 2-lane interleave (stride scheduler).
 
@@ -361,6 +368,9 @@ def peek_clpm_sort_inplace(
     then EMA-smoothed (α=0.3). `big_lane_share` arg is ignored in this
     mode. `slo_budget_s` (default 2.0) is the denominator for age_pressure.
 
+    `min_cluster_depth` (default 0): a shared prefix shorter than this forms no
+    cluster, so a chat template common to all requests does not make one.
+
     Returns the deprioritize set (for validation).
     """
     import time as _time
@@ -368,7 +378,7 @@ def peek_clpm_sort_inplace(
     # One Rust call: per-rid score across the pending tree.
     req_scores = tree.compute_req_scores()
     # One Rust call: per-rid (cluster_node, depth, size) or None.
-    all_info = tree.all_cluster_info()
+    all_info = tree.all_cluster_info(min_cluster_depth)
 
     def _mh(r: _ReqLike) -> int:
         if main_hits is not None:
@@ -605,6 +615,7 @@ def peek_clpm_sort_native(
     dynamic_lane: bool = False,
     slo_budget_s: float = 2.0,
     now_s: Optional[float] = None,
+    min_cluster_depth: int = 0,
 ) -> Set[str]:
     """`peek_clpm_sort_inplace` computed in Rust (`PendingTree.clpm_order`).
 
@@ -621,7 +632,7 @@ def peek_clpm_sort_native(
             deprioritize_threshold=deprioritize_threshold, main_hits=main_hits,
             arrival_ts=arrival_ts, age_alpha=age_alpha, big_lane_share=big_lane_share,
             group_major=group_major, dynamic_lane=dynamic_lane, slo_budget_s=slo_budget_s,
-            now_s=now_s)
+            now_s=now_s, min_cluster_depth=min_cluster_depth)
     rids = [rid_to_int[r.rid] for r in waiting_queue]
     mh = [main_hits.get(i, 0) for i in rids]
     tok_lens = [len(r.origin_input_ids) + len(r.output_ids or ()) for r in waiting_queue]
@@ -639,6 +650,7 @@ def peek_clpm_sort_native(
         int(check_threshold), int(deprioritize_threshold), float(age_alpha),
         float(big_lane_share), bool(group_major), bool(dynamic_lane),
         float(slo_budget_s), _dyn_lane_state.get(key, 0.3),
+        min_cluster_depth=int(min_cluster_depth),
     )
     if out is None:
         _clpm_native_stats["stale_fallback"] += 1
@@ -647,7 +659,7 @@ def peek_clpm_sort_native(
             deprioritize_threshold=deprioritize_threshold, main_hits=main_hits,
             arrival_ts=arrival_ts, age_alpha=age_alpha, big_lane_share=big_lane_share,
             group_major=group_major, dynamic_lane=dynamic_lane, slo_budget_s=slo_budget_s,
-            now_s=now_s)
+            now_s=now_s, min_cluster_depth=min_cluster_depth)
     _clpm_native_stats["native"] += 1
     order, depr_idx, dyn = out
     if dyn is not None:

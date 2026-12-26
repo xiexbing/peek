@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CacheMirror tracks sglang 0.5.23's real Python UnifiedTreeCore exactly, and the
+"""CacheMirror tracks sglang's real Python UnifiedTreeCore exactly, and the
 native mirror dual-walk equals the Python stepwise dual-walk.
 
 Drives the REAL tree-core structural primitives (_add_new_node, _split_node,
@@ -29,13 +29,14 @@ import pytest
 sglang = pytest.importorskip("sglang")
 try:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
-except Exception:  # pragma: no cover - 0.5.12
-    pytest.skip("needs sglang 0.5.23 UnifiedTreeCore", allow_module_level=True)
+except Exception:  # pragma: no cover - older sglang
+    pytest.skip("needs sglang's UnifiedTreeCore", allow_module_level=True)
 
 from array import array
 from types import SimpleNamespace
 
 import torch
+from sglang.srt.mem_cache.kv.plan import TreeSlot
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 
@@ -79,6 +80,7 @@ def _core():
         token_to_kv_pool_allocator=SimpleNamespace(device="cpu"),
         enable_kv_cache_events=False, dynamo_kv_event_format=False,
         kv_event_lora_names=None,
+        tree_slots=(TreeSlot(component=str(ComponentType.FULL), family="full"),),
     )
     return UnifiedTreeCore(params, {ComponentType.FULL: _Comp()})
 
@@ -175,13 +177,39 @@ def test_bootstrap_from_populated_tree():
     assert m.broken() is None and m.paths() == _sg_paths(core)
 
 
-def test_namespaced_key_breaks_mirror():
+def _hits(m, *prompts):
+    pt = PendingTree()
+    for i, p in enumerate(prompts):
+        pt.insert(i, p)
+    hits = pt.compute_main_hits_mirror(m)
+    return [hits.get(i, 0) for i in range(len(prompts))]
+
+
+@pytest.mark.parametrize("ns", [{"extra_key": "lora-a"}, {"cache_salt": "s"}])
+def test_namespaced_nodes_are_skipped(ns):
     core = _core()
     m = cache_mirror.attach(core)
-    core._add_new_node(core.root_node, RadixKey(array("q", [1, 2]), "lora-a"), torch.arange(2))
+    child = core._add_new_node(
+        core.root_node, RadixKey(array("q", [1, 2, 3]), **ns), torch.arange(3))
+    core._split_node(child.key, child, 2)
+    core._remove_leaf_from_parent(child)
+    _insert(core, [1, 2, 9])
+    assert m.broken() is None
+    assert _hits(m, [1, 2, 3], [1, 2, 9, 9]) == [2, 3]
+
+
+@pytest.mark.parametrize("tokens", [array("q", [1, -1]), [1, 1 << 40]])
+def test_unmirrorable_token_breaks_mirror(tokens):
+    core = _core()
+    m = cache_mirror.attach(core)
+    node = SimpleNamespace(id=1, key=RadixKey(array("q", [1, 2])), children={})
+    node.key.token_ids = tokens
+    cache_mirror._add(m, int(core.root_node.id), 1, node.key)
     assert m.broken() is not None
     with pytest.raises(RuntimeError):
         PendingTree().compute_main_hits_mirror(m)
+    core.reset()                          # a cache reset starts it again
+    assert m.broken() is None
 
 
 def test_insert_i64_bytes_equals_list_insert():

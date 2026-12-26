@@ -56,8 +56,7 @@ def test_scheduler_class_marked_installed(installed):
 
 
 def test_scheduler_methods_replaced(installed):
-    """The three Scheduler entry points PEEK hooks
-    (``schedule``, ``add_request``, ``finish_requests``) must no longer
+    """The Scheduler entry points PEEK hooks must no longer
     point at vLLM's stock implementations once patch_hook installs.
 
     We compare against a fresh import of the unwrapped classes from
@@ -68,7 +67,8 @@ def test_scheduler_methods_replaced(installed):
     Scheduler = installed["Scheduler"]
     # Patched closures live in peek.online.engines.vllm.patch_hook;
     # stock methods live in vllm.v1.core.sched.scheduler.
-    for name in ("schedule", "add_request", "finish_requests"):
+    for name in ("schedule", "add_request", "finish_requests",
+                 "_reorder_waiting_by_cached_prefix"):
         method = getattr(Scheduler, name)
         # Unbound function; .__module__ is set to the *defining* module.
         mod = getattr(method, "__module__", "")
